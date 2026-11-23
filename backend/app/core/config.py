@@ -65,3 +65,8 @@ CORS_ORIGINS = os.getenv("CORS_ORIGINS", "")
 JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY", "dev_jwt_secret_key_repo_impact_2026")
 JWT_ALGORITHM = "HS256"
 SESSION_EXPIRE_HOURS = 24
+
+# Groq LLM Configuration for Conversational Repository Intelligence
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b")
+GROQ_API_BASE_URL = os.getenv("GROQ_API_BASE_URL", "https://api.groq.com/openai/v1")

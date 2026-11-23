@@ -1,17 +1,29 @@
+import logging
 from typing import List, Dict, Any, Optional
 import httpx
 
+from app.core.config import GROQ_API_KEY, GROQ_MODEL, GROQ_API_BASE_URL
 from app.rag.hybrid import FusedEvidence
+
+logger = logging.getLogger(__name__)
 
 
 class AnswerGenerator:
     """
     Evidence-grounded answer generator for repository questions.
     Synthesizes structural Graph RAG facts, exact source lines, and code chunks.
-    Supports local LLMs (Ollama / local inference endpoints) with a robust grounded synthesizer fallback.
+    Supports Groq cloud LLMs (e.g. Qwen, Llama) and local LLMs (Ollama) with a robust grounded synthesizer fallback.
     """
 
-    def __init__(self, local_llm_url: Optional[str] = None, model_name: str = "qwen2.5-coder"):
+    def __init__(
+        self,
+        groq_api_key: Optional[str] = None,
+        groq_model: Optional[str] = None,
+        local_llm_url: Optional[str] = None,
+        model_name: str = "qwen2.5-coder"
+    ):
+        self.groq_api_key = groq_api_key if groq_api_key is not None else GROQ_API_KEY
+        self.groq_model = groq_model or GROQ_MODEL
         self.local_llm_url = local_llm_url
         self.model_name = model_name
 
@@ -28,15 +40,95 @@ class AnswerGenerator:
                 "The requested symbols or components do not appear to exist in this repository's indexed codebase."
             )
 
-        # 1. Attempt local LLM call if endpoint is active
+        # 1. Attempt Groq Cloud LLM if API key is configured
+        if self.groq_api_key:
+            try:
+                answer = self._call_groq_llm(query, evidence, history, unsupported_feedback)
+                if answer and answer.strip():
+                    return answer.strip()
+            except Exception as e:
+                logger.warning(f"Groq LLM call error: {e}; falling back to grounded synthesizer")
+
+        # 2. Attempt local LLM call if endpoint is active
         if self.local_llm_url:
             try:
-                return self._call_local_llm(query, evidence, history, unsupported_feedback)
+                answer = self._call_local_llm(query, evidence, history, unsupported_feedback)
+                if answer and answer.strip():
+                    return answer.strip()
             except Exception:
                 pass  # Fall back to grounded evidence synthesizer
 
-        # 2. Deterministic Evidence-Grounded Synthesizer
+        # 3. Deterministic Evidence-Grounded Synthesizer
         return self._synthesize_grounded_answer(query, evidence, history)
+
+    def _call_groq_llm(
+        self,
+        query: str,
+        evidence: List[FusedEvidence],
+        history: Optional[List[Dict[str, str]]],
+        unsupported_feedback: Optional[List[str]]
+    ) -> str:
+        system_content = (
+            "You are Prathiksha, an expert AI Repository Intelligence assistant. "
+            "You answer questions about the repository codebase using ONLY the provided code evidence and structural graph relationships.\n"
+            "Guidelines:\n"
+            "1. Answer clearly, accurately, and directly address the user's question.\n"
+            "2. Mention the specific file paths and line ranges where functions/classes/components are defined.\n"
+            "3. If relevant, explain callers, dependencies, or connected tests shown in the graph context.\n"
+            "4. Do NOT hallucinate or speculate about files or functions not present in the evidence.\n"
+            "5. Format your response cleanly using GitHub-flavored Markdown."
+        )
+
+        evidence_blocks = []
+        for idx, e in enumerate(evidence, 1):
+            block = [f"### Evidence [{idx}]: `{e.file_path}` (Lines {e.start_line}-{e.end_line})"]
+            if e.symbol_name:
+                block.append(f"Symbol: {e.symbol_type} `{e.symbol_name}`")
+            if e.graph_context:
+                ctx = e.graph_context
+                rel = ctx.get("relation_type", "")
+                node = ctx.get("node_id", "")
+                direction = ctx.get("direction", "")
+                block.append(f"Graph Relation: {direction} ({rel}) with `{node}`")
+            block.append(f"```{e.language or 'javascript'}\n{e.content}\n```")
+            evidence_blocks.append("\n".join(block))
+
+        evidence_str = "\n\n".join(evidence_blocks)
+
+        user_content = f"### REPOSITORY EVIDENCE:\n{evidence_str}\n\n"
+        if unsupported_feedback:
+            user_content += (
+                f"NOTE: In a previous attempt, these claims could not be verified from repository evidence: "
+                f"{', '.join(unsupported_feedback)}. Do NOT make ungrounded claims.\n\n"
+            )
+        user_content += f"### USER QUESTION:\n{query}"
+
+        messages = [{"role": "system", "content": system_content}]
+        if history:
+            for turn in history[-6:]:
+                role = turn.get("role", "user")
+                if role in ("user", "assistant"):
+                    messages.append({"role": role, "content": turn.get("content", "")})
+
+        messages.append({"role": "user", "content": user_content})
+
+        url = f"{GROQ_API_BASE_URL.rstrip('/')}/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {self.groq_api_key}",
+            "Content-Type": "application/json"
+        }
+        payload = {
+            "model": self.groq_model,
+            "messages": messages,
+            "temperature": 0.2,
+            "max_tokens": 1024
+        }
+
+        with httpx.Client(timeout=25.0) as client:
+            resp = client.post(url, headers=headers, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+            return data["choices"][0]["message"]["content"]
 
     def _call_local_llm(
         self,
@@ -87,11 +179,8 @@ class AnswerGenerator:
         """
         parts = []
 
-        # Target symbols identified
-        target_symbols = [e.symbol_name for e in evidence if e.symbol_name and e.symbol_type != "File"]
         top_chunk = evidence[0]
-
-        parts.append(f"Based on the repository source code and structural knowledge graph:")
+        parts.append("Based on the repository source code and structural knowledge graph:")
 
         # Explain primary matching symbol
         if top_chunk.symbol_name:

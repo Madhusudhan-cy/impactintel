@@ -7,6 +7,7 @@
 *.pkcs8
 id_rsa*
 cred*.txt
+ngrok
 
 # SQLite databases & Local stores
 *.db

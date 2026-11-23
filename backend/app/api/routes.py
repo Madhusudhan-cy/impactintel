@@ -793,7 +793,12 @@ def list_repositories(
                     for repo in repos:
                         fn = repo.get("full_name", "")
                         # Only include repos owned by this GitHub user
-                        repo_owner_login = repo.get("owner", {}).get("login", "")
+                        repo_owner = repo.get("owner")
+                        if isinstance(repo_owner, dict):
+                            repo_owner_login = repo_owner.get("login", "")
+                        else:
+                            repo_owner_login = str(repo_owner or "")
+
                         if repo_owner_login.lower() != github_login.lower():
                             continue
                         if fn and fn not in seen_full_names:

@@ -56,16 +56,43 @@ class EvidenceVerifier:
         claims: List[ClaimVerification] = []
         unsupported: List[str] = []
 
+        ENGLISH_EXPLANATORY_WORDS = {
+            "this", "that", "these", "those", "function", "method", "class",
+            "file", "calls", "called", "component", "returns", "based", "evidence",
+            "repository", "source", "which", "where", "shows", "defined", "definition",
+            "internal", "external", "implementation", "logic", "cannot", "could", "should",
+            "described", "provided", "dependencies", "dependency", "visible", "summary",
+            "contract", "behavior", "arguments", "argument", "object", "input", "output",
+            "unknown", "contains", "contain", "accepts", "accept", "example", "asserted",
+            "breakdown", "either", "neither", "available", "present", "details", "caller",
+            "callers", "lines", "line", "code", "snippet", "snippets", "test", "tests",
+            "import", "imports", "imported", "export", "exports", "exported", "parameter",
+            "parameters", "value", "values", "result", "results", "statement", "statements",
+            "module", "modules", "package", "packages", "service", "services", "handler",
+            "therefore", "however", "furthermore", "moreover", "specifically", "additionally"
+        }
+
         for sentence in raw_sentences:
+            s_lower = sentence.lower()
+            # If the sentence is explicitly reporting the absence of evidence or disclaimer, it is valid
+            if any(phrase in s_lower for phrase in (
+                "not provided", "not show", "not visible", "cannot be", "no internal",
+                "not found", "does not show", "does not contain", "not appear", "not present"
+            )):
+                claims.append(
+                    ClaimVerification(
+                        claim=sentence,
+                        status="Supported",
+                        reason="Absence-of-evidence disclaimer"
+                    )
+                )
+                continue
+
             # Extract technical terms, identifiers, and symbols mentioned in the sentence
             mentioned_identifiers = re.findall(r"[a-zA-Z_][a-zA-Z0-9_]*", sentence)
             meaningful_identifiers = [
                 tok.lower() for tok in mentioned_identifiers
-                if len(tok) > 3 and tok.lower() not in (
-                    "this", "that", "these", "those", "function", "method", "class",
-                    "file", "calls", "called", "component", "returns", "based", "evidence",
-                    "repository", "source", "which", "where", "shows", "defined"
-                )
+                if len(tok) > 3 and tok.lower() not in ENGLISH_EXPLANATORY_WORDS
             ]
 
             if not meaningful_identifiers:
