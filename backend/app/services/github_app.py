@@ -24,9 +24,9 @@ class GitHubAppService:
         private_key: Optional[str] = None,
         base_url: Optional[str] = None
     ):
-        self.app_id = app_id or GITHUB_APP_ID
-        self.base_url = (base_url or GITHUB_API_BASE_URL).rstrip("/")
-        self.private_key = private_key or self._load_private_key()
+        self.app_id = GITHUB_APP_ID if app_id is None else app_id
+        self.base_url = (GITHUB_API_BASE_URL if base_url is None else base_url).rstrip("/")
+        self.private_key = self._load_private_key() if private_key is None else private_key
         self._token_cache: Dict[int, Dict[str, Any]] = {}
 
     def _load_private_key(self) -> str:

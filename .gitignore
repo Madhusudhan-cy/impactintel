@@ -6,6 +6,7 @@
 *.key
 *.pkcs8
 id_rsa*
+cred*.txt
 
 # SQLite databases & Local stores
 *.db

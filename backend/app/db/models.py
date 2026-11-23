@@ -39,6 +39,8 @@ class Repository(Base):
     owner = Column(String(255), nullable=False)
     default_branch = Column(String(100), default="main", nullable=False)
     installation_id = Column(Integer, nullable=True, index=True)
+    # GitHub login of the user who indexed/registered this repository
+    indexed_by_github_login = Column(String(255), nullable=True, index=True)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
     updated_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc), nullable=False)
 

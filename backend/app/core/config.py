@@ -1,6 +1,22 @@
 import os
 from pathlib import Path
 
+# Load .env file from project root (two levels up from this file: backend/app/core/ -> root)
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent
+_ENV_FILE = _PROJECT_ROOT / ".env"
+
+if _ENV_FILE.exists():
+    with open(_ENV_FILE) as _f:
+        for _line in _f:
+            _line = _line.strip()
+            if _line and not _line.startswith("#") and "=" in _line:
+                _key, _, _val = _line.partition("=")
+                _key = _key.strip()
+                _val = _val.strip()
+                # Don't override existing env vars set externally (e.g., on Render)
+                if _key and _key not in os.environ:
+                    os.environ[_key] = _val
+
 # Supported file extensions for JavaScript/TypeScript extraction
 SUPPORTED_JS_TS_EXTENSIONS = {
     ".js",

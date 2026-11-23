@@ -39,6 +39,73 @@ _PROCESSED_DELIVERIES: set = set()
 _CONVERSATION_MANAGER = ConversationManager()
 
 
+def _get_sample_repo_path() -> Optional[Path]:
+    """Find local sample-repository directory regardless of working directory."""
+    p1 = Path("sample-repository")
+    if p1.exists():
+        return p1
+    p2 = Path(__file__).resolve().parent.parent.parent.parent / "sample-repository"
+    if p2.exists():
+        return p2
+    return None
+
+
+
+def get_current_user_optional(authorization: Optional[str] = Header(None)) -> Optional[Dict[str, Any]]:
+    """Extract authenticated user from JWT Bearer token if present."""
+    if not authorization or not authorization.startswith("Bearer "):
+        return None
+    token = authorization.split("Bearer ", 1)[1]
+    decoded = GitHubOAuthService.decode_session_jwt(token)
+    if not decoded:
+        return None
+    return decoded.get("user")
+
+
+def _get_current_user_required(authorization: Optional[str] = None) -> Dict[str, Any]:
+    """Extract and require authenticated user from JWT Bearer token. Raises 401 if missing."""
+    user = get_current_user_optional(authorization)
+    if not user:
+        if ALLOW_DEV_BYPASS:
+            return {
+                "id": 1001,
+                "login": "dev-user",
+                "name": "Local Developer",
+                "email": "dev@localhost",
+            }
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required")
+    return user
+
+
+def _require_repo_access(repository, current_user: Dict[str, Any]) -> None:
+    """
+    Enforce that the current user owns the repository.
+    A repo is accessible if:
+      - indexed_by_github_login matches the current user's login, OR
+      - indexed_by_github_login is NULL (legacy/unowned — only accessible to repo's GitHub owner)
+    Raises HTTP 403 if the user does not own the repository.
+    """
+    if ALLOW_DEV_BYPASS and repository.full_name in ("org/shop-repo", "testorg/sample-repo"):
+        return
+
+    login = current_user.get("login", "")
+    repo_owner = getattr(repository, "indexed_by_github_login", None)
+
+    # If ownership is tracked, enforce it strictly
+    if repo_owner and repo_owner.lower() != login.lower():
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"You do not have access to repository '{repository.full_name}'"
+        )
+    # If repo_owner is NULL (legacy), check that the GitHub repo owner matches
+    if not repo_owner and repository.owner.lower() != login.lower():
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"You do not have access to repository '{repository.full_name}'"
+        )
+
+
+
 # Pydantic Request Models
 class ManualAnalysisRequest(BaseModel):
     changed_files: List[Dict[str, Any]] = Field(
@@ -186,10 +253,23 @@ def trigger_index(
     owner: str,
     repo: str,
     payload: IndexRepositoryRequest,
+    authorization: Optional[str] = Header(None),
     db: Session = Depends(get_db)
 ):
     full_name = f"{owner}/{repo}"
     indexer = RepositoryIndexer()
+
+    # Require authentication — only the repo's GitHub owner can index it
+    current_user = _get_current_user_required(authorization)
+    github_login = current_user.get("login", "")
+
+    # Only allow a user to index repos they own on GitHub (allow sample-repos in dev bypass)
+    is_sample_dev = ALLOW_DEV_BYPASS and (full_name in ("org/shop-repo", "testorg/sample-repo") or payload.directory_path)
+    if not is_sample_dev and github_login.lower() != owner.lower():
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"You can only index repositories you own. '{owner}' does not match your GitHub login '{github_login}'."
+        )
 
     # 1. Explicit local directory path provided (e.g. testing)
     if payload.directory_path:
@@ -204,11 +284,11 @@ def trigger_index(
             commit_sha=payload.commit_sha
         )
     # 2. Local fallback for sample-repository only when development bypass is explicitly enabled
-    elif ALLOW_DEV_BYPASS and (full_name in ("org/shop-repo", "testorg/sample-repo")) and Path("sample-repository").exists():
+    elif ALLOW_DEV_BYPASS and (full_name in ("org/shop-repo", "testorg/sample-repo")) and _get_sample_repo_path():
         commit_index = indexer.index_directory(
             db=db,
             full_name=full_name,
-            directory_path=Path("sample-repository"),
+            directory_path=_get_sample_repo_path(),
             branch=payload.branch,
             commit_sha=payload.commit_sha
         )
@@ -229,6 +309,12 @@ def trigger_index(
                 installation_id=remote_ctx.installation_id
             )
 
+    # Store ownership: mark this repo as indexed by the current user
+    repository = db.query(Repository).filter(Repository.full_name == full_name).first()
+    if repository and not repository.indexed_by_github_login:
+        repository.indexed_by_github_login = github_login
+        db.commit()
+
     return {
         "status": commit_index.status,
         "repository": full_name,
@@ -242,11 +328,19 @@ def trigger_index(
 
 # 4. Check Indexing Status
 @api_router.get("/repos/{owner}/{repo}/index/status")
-def get_indexing_status(owner: str, repo: str, db: Session = Depends(get_db)):
+def get_indexing_status(
+    owner: str,
+    repo: str,
+    authorization: Optional[str] = Header(None),
+    db: Session = Depends(get_db)
+):
+    current_user = _get_current_user_required(authorization)
     full_name = f"{owner}/{repo}"
     repository = db.query(Repository).filter(Repository.full_name == full_name).first()
     if not repository:
         raise HTTPException(status_code=404, detail=f"Repository '{full_name}' not registered")
+
+    _require_repo_access(repository, current_user)
 
     commit_index = (
         db.query(CommitIndex)
@@ -276,9 +370,16 @@ def manual_analyze_pr(
     repo: str,
     pr_number: int,
     payload: ManualAnalysisRequest,
+    authorization: Optional[str] = Header(None),
     db: Session = Depends(get_db)
 ):
+    current_user = _get_current_user_required(authorization)
     full_name = f"{owner}/{repo}"
+    repository = db.query(Repository).filter(Repository.full_name == full_name).first()
+    if not repository:
+        raise HTTPException(status_code=404, detail=f"Repository '{full_name}' not found")
+    _require_repo_access(repository, current_user)
+
     analyzer = PullRequestImpactService()
 
     try:
@@ -312,11 +413,18 @@ def manual_analyze_pr(
 
 # 6. List PR Analyses History
 @api_router.get("/repos/{owner}/{repo}/pulls")
-def list_pr_analyses(owner: str, repo: str, db: Session = Depends(get_db)):
+def list_pr_analyses(
+    owner: str,
+    repo: str,
+    authorization: Optional[str] = Header(None),
+    db: Session = Depends(get_db)
+):
+    current_user = _get_current_user_required(authorization)
     full_name = f"{owner}/{repo}"
     repository = db.query(Repository).filter(Repository.full_name == full_name).first()
     if not repository:
         raise HTTPException(status_code=404, detail=f"Repository '{full_name}' not found")
+    _require_repo_access(repository, current_user)
 
     records = RepositoryStore.list_pr_analyses(db, repository.id)
     return [
@@ -335,11 +443,19 @@ def list_pr_analyses(owner: str, repo: str, db: Session = Depends(get_db)):
 
 # 7. Retrieve Specific PR Analysis with Full Report
 @api_router.get("/repos/{owner}/{repo}/pulls/{pr_number}")
-def get_pr_analysis(owner: str, repo: str, pr_number: int, db: Session = Depends(get_db)):
+def get_pr_analysis(
+    owner: str,
+    repo: str,
+    pr_number: int,
+    authorization: Optional[str] = Header(None),
+    db: Session = Depends(get_db)
+):
+    current_user = _get_current_user_required(authorization)
     full_name = f"{owner}/{repo}"
     repository = db.query(Repository).filter(Repository.full_name == full_name).first()
     if not repository:
         raise HTTPException(status_code=404, detail=f"Repository '{full_name}' not found")
+    _require_repo_access(repository, current_user)
 
     record = RepositoryStore.get_pr_analysis(db, repository.id, pr_number)
     if not record:
@@ -377,12 +493,15 @@ def chat_with_repository(
     owner: str,
     repo: str,
     payload: ChatRequest,
+    authorization: Optional[str] = Header(None),
     db: Session = Depends(get_db)
 ):
+    current_user = _get_current_user_required(authorization)
     full_name = f"{owner}/{repo}"
     repository = db.query(Repository).filter(Repository.full_name == full_name).first()
     if not repository:
         raise HTTPException(status_code=404, detail=f"Repository '{full_name}' not found. Please index it first.")
+    _require_repo_access(repository, current_user)
 
     # Load stored graph
     ckg, commit_index = RepositoryStore.load_graph(db, repository.id)
@@ -394,8 +513,8 @@ def chat_with_repository(
     if not chunks:
         # Fallback to chunking sample-repository or local directory
         chunker = CodeChunker()
-        repo_dir = Path("sample-repository")
-        if repo_dir.exists():
+        repo_dir = _get_sample_repo_path()
+        if repo_dir and repo_dir.exists():
             chunks = chunker.chunk_repository(repo_dir, repository_id=repository.id)
             VectorRetriever.save_chunks_to_db(db, repository.id, chunks)
 
@@ -446,12 +565,15 @@ def get_chat_history(
     owner: str,
     repo: str,
     conversation_id: str,
+    authorization: Optional[str] = Header(None),
     db: Session = Depends(get_db)
 ):
+    current_user = _get_current_user_required(authorization)
     full_name = f"{owner}/{repo}"
     repository = db.query(Repository).filter(Repository.full_name == full_name).first()
     if not repository:
         raise HTTPException(status_code=404, detail=f"Repository '{full_name}' not found")
+    _require_repo_access(repository, current_user)
 
     history = _CONVERSATION_MANAGER.get_history(conversation_id, repository.id)
     if not history:
@@ -473,16 +595,6 @@ def get_chat_history(
 # ============================================================================
 # 10. GitHub OAuth Authentication & Session Endpoints (Increment 5)
 # ============================================================================
-
-def get_current_user_optional(authorization: Optional[str] = Header(None)) -> Optional[Dict[str, Any]]:
-    """Extract authenticated user from JWT Bearer token if present."""
-    if not authorization or not authorization.startswith("Bearer "):
-        return None
-    token = authorization.split("Bearer ", 1)[1]
-    decoded = GitHubOAuthService.decode_session_jwt(token)
-    if not decoded:
-        return None
-    return decoded.get("user")
 
 
 @api_router.get("/auth/github/url")
@@ -611,13 +723,28 @@ def list_repositories(
     authorization: Optional[str] = Header(None),
     db: Session = Depends(get_db)
 ):
-    """List repositories registered in the platform and accessible to the user."""
+    """List only the repositories belonging to the authenticated user."""
     user = get_current_user_optional(authorization)
-    if not user and not ALLOW_DEV_BYPASS:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated")
+    if not user:
+        if ALLOW_DEV_BYPASS:
+            user = {
+                "id": 1001,
+                "login": "dev-user",
+                "name": "Local Developer",
+                "email": "dev@localhost",
+            }
+        else:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated")
 
-    # Build DB-indexed repos map for enrichment
-    db_repos = {r.full_name: r for r in db.query(Repository).all()}
+    github_login = user.get("login", "") if user else ""
+
+    # Build DB-indexed repos map — filtered to this user only (or sample repos in dev bypass)
+    db_repos = {
+        r.full_name: r for r in db.query(Repository).all()
+        if (ALLOW_DEV_BYPASS and r.full_name in ("org/shop-repo", "testorg/sample-repo"))
+        or (r.indexed_by_github_login and r.indexed_by_github_login.lower() == github_login.lower())
+        or (not r.indexed_by_github_login and r.owner.lower() == github_login.lower())
+    }
     results = []
 
     def _enrich_with_db(full_name: str, base: dict) -> dict:
@@ -665,13 +792,17 @@ def list_repositories(
                     repos = gh.list_accessible_repositories(inst_id)
                     for repo in repos:
                         fn = repo.get("full_name", "")
+                        # Only include repos owned by this GitHub user
+                        repo_owner_login = repo.get("owner", {}).get("login", "")
+                        if repo_owner_login.lower() != github_login.lower():
+                            continue
                         if fn and fn not in seen_full_names:
                             seen_full_names.add(fn)
                             results.append(_enrich_with_db(fn, {
                                 "id": repo.get("id"),
                                 "name": repo.get("name"),
                                 "full_name": fn,
-                                "owner": repo.get("owner", {}).get("login"),
+                                "owner": repo_owner_login,
                                 "description": repo.get("description") or "",
                                 "default_branch": repo.get("default_branch", "main"),
                                 "private": repo.get("private", False),
@@ -683,7 +814,7 @@ def list_repositories(
         except Exception as e:
             logger.error(f"Failed to fetch user installations: {e}")
 
-    # Also surface any DB-registered repos the user may have added manually
+    # Also surface any DB-registered repos this user indexed (not already in results from GitHub App)
     for full_name, r in db_repos.items():
         if not any(res["full_name"] == full_name for res in results):
             latest_idx = (
@@ -709,7 +840,8 @@ def list_repositories(
             })
 
     # Dev-mode: inject sample-repository if present and not already in results
-    if ALLOW_DEV_BYPASS and Path("sample-repository").exists():
+    sample_dir = _get_sample_repo_path()
+    if ALLOW_DEV_BYPASS and sample_dir:
         if not any(r["full_name"] == "org/shop-repo" for r in results):
             results.insert(0, {
                 "id": 1,
@@ -734,27 +866,17 @@ def list_repositories(
 def get_repository_details(
     owner: str,
     repo: str,
+    authorization: Optional[str] = Header(None),
     db: Session = Depends(get_db)
 ):
     """Retrieve metadata and indexing summary for a specific repository."""
+    current_user = _get_current_user_required(authorization)
     full_name = f"{owner}/{repo}"
     repository = db.query(Repository).filter(Repository.full_name == full_name).first()
     if not repository:
-        # Dev-mode: return stub for sample repository
-        if ALLOW_DEV_BYPASS and (full_name == "org/shop-repo" or Path("sample-repository").exists()):
-            return {
-                "id": 1,
-                "name": repo,
-                "full_name": full_name,
-                "owner": owner,
-                "default_branch": "main",
-                "private": False,
-                "languages": ["JavaScript", "Python"],
-                "indexing_status": "NOT_INDEXED",
-                "total_nodes": 0,
-                "total_edges": 0
-            }
         raise HTTPException(status_code=404, detail=f"Repository '{full_name}' not found")
+
+    _require_repo_access(repository, current_user)
 
     latest_idx = (
         db.query(CommitIndex)
@@ -784,13 +906,17 @@ def get_repository_details(
 def remove_repository(
     owner: str,
     repo: str,
+    authorization: Optional[str] = Header(None),
     db: Session = Depends(get_db)
 ):
     """Remove repository from the local application database (does NOT delete GitHub repo)."""
+    current_user = _get_current_user_required(authorization)
     full_name = f"{owner}/{repo}"
     repository = db.query(Repository).filter(Repository.full_name == full_name).first()
     if not repository:
         raise HTTPException(status_code=404, detail=f"Repository '{full_name}' not found")
+
+    _require_repo_access(repository, current_user)
 
     db.delete(repository)
     db.commit()
@@ -805,13 +931,16 @@ def remove_repository(
 def get_graph_summary(
     owner: str,
     repo: str,
+    authorization: Optional[str] = Header(None),
     db: Session = Depends(get_db)
 ):
     """Return high-level Code Knowledge Graph summary and node type counts."""
+    current_user = _get_current_user_required(authorization)
     full_name = f"{owner}/{repo}"
     repository = db.query(Repository).filter(Repository.full_name == full_name).first()
     if not repository:
         raise HTTPException(status_code=404, detail=f"Repository '{full_name}' not registered")
+    _require_repo_access(repository, current_user)
 
     ckg, commit_index = RepositoryStore.load_graph(db, repository.id)
     if not ckg:
@@ -843,13 +972,16 @@ def search_graph_nodes(
     q: Optional[str] = Query(None, description="Search query string"),
     node_type: Optional[str] = Query(None, description="Filter by NodeType (Function, Component, ApiRoute, etc.)"),
     limit: int = Query(50, ge=1, le=200),
+    authorization: Optional[str] = Header(None),
     db: Session = Depends(get_db)
 ):
     """Search nodes in the repository's Code Knowledge Graph."""
+    current_user = _get_current_user_required(authorization)
     full_name = f"{owner}/{repo}"
     repository = db.query(Repository).filter(Repository.full_name == full_name).first()
     if not repository:
         raise HTTPException(status_code=404, detail=f"Repository '{full_name}' not registered")
+    _require_repo_access(repository, current_user)
 
     ckg, _ = RepositoryStore.load_graph(db, repository.id)
     if not ckg:
@@ -888,13 +1020,16 @@ def get_graph_node_details(
     owner: str,
     repo: str,
     node_id: str = Query(..., description="Target node ID, e.g. 'src/services/paymentService.js::processPayment'"),
+    authorization: Optional[str] = Header(None),
     db: Session = Depends(get_db)
 ):
     """Retrieve full details, incoming callers, outgoing dependencies, and tests for a specific node."""
+    current_user = _get_current_user_required(authorization)
     full_name = f"{owner}/{repo}"
     repository = db.query(Repository).filter(Repository.full_name == full_name).first()
     if not repository:
         raise HTTPException(status_code=404, detail=f"Repository '{full_name}' not registered")
+    _require_repo_access(repository, current_user)
 
     ckg, _ = RepositoryStore.load_graph(db, repository.id)
     if not ckg or node_id not in ckg.graph:
@@ -944,16 +1079,19 @@ def get_graph_neighbors_for_react_flow(
     repo: str,
     node_id: Optional[str] = Query(None, description="Center node ID for on-demand lazy expansion"),
     max_nodes: int = Query(25, ge=5, le=100),
+    authorization: Optional[str] = Header(None),
     db: Session = Depends(get_db)
 ):
     """
     Format subgraphs directly into React Flow elements (nodes & edges)
     with positions, styles, and labels for lazy exploration.
     """
+    current_user = _get_current_user_required(authorization)
     full_name = f"{owner}/{repo}"
     repository = db.query(Repository).filter(Repository.full_name == full_name).first()
     if not repository:
         raise HTTPException(status_code=404, detail=f"Repository '{full_name}' not registered")
+    _require_repo_access(repository, current_user)
 
     ckg, _ = RepositoryStore.load_graph(db, repository.id)
     if not ckg:
