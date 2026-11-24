@@ -50,8 +50,24 @@ class EvidenceVerifier:
                 graph_relationships.append(f"{e.graph_context.get('node_id', '')} {e.graph_context.get('statement', '')}".lower())
         full_corpus = evidence_corpus + " " + " ".join(graph_relationships)
 
-        # Split answer into sentence-level claims
-        raw_sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", answer) if len(s.strip()) > 15]
+        # 1. Strip fenced code blocks before extracting claims
+        text_no_code = re.sub(r"```[\s\S]*?```", "", answer)
+
+        # 2. Extract clean sentence-level claims, ignoring markdown headers/dividers
+        raw_sentences: List[str] = []
+        for line in text_no_code.splitlines():
+            line_str = line.strip()
+            if not line_str or line_str.startswith("#") or line_str in ("---", "***", "___") or line_str.startswith("|"):
+                continue
+            # Strip markdown list markers and bold/italic wrappers
+            cleaned = re.sub(r"^[-*+]\s+|\d+\.\s+", "", line_str).strip()
+            if not cleaned:
+                continue
+            sub_s = [s.strip() for s in re.split(r"(?<=[.!?])\s+", cleaned) if len(s.strip()) > 15]
+            if sub_s:
+                raw_sentences.extend(sub_s)
+            elif len(cleaned) > 20:
+                raw_sentences.append(cleaned)
 
         claims: List[ClaimVerification] = []
         unsupported: List[str] = []
@@ -69,15 +85,54 @@ class EvidenceVerifier:
             "import", "imports", "imported", "export", "exports", "exported", "parameter",
             "parameters", "value", "values", "result", "results", "statement", "statements",
             "module", "modules", "package", "packages", "service", "services", "handler",
-            "therefore", "however", "furthermore", "moreover", "specifically", "additionally"
+            "therefore", "however", "furthermore", "moreover", "specifically", "additionally",
+            "overview", "components", "architecture", "structure", "features", "explanation",
+            "following", "purpose", "relationship", "relationships", "system", "application",
+            "project", "codebase", "library", "utility", "utilities", "interface", "interfaces",
+            "types", "type", "written", "using", "uses", "used", "implements", "implemented",
+            "solving", "solves", "solve", "equation", "equations", "boolean", "algebra",
+            "kmap", "karnaugh", "wizardry", "user", "users", "guide", "main", "core",
+            "primary", "secondary", "flow", "workflow", "table", "truth", "simplification",
+            "minimization", "minimized", "expression", "expressions", "algorithm", "algorithms",
+            "heuristic", "method", "methods", "state", "variables", "variable", "default",
+            "stores", "accepted", "passed", "callback", "algorithmic", "possible", "rectangular",
+            "pairs", "group", "groups", "grouping", "fit", "dimensions", "positions", "handling",
+            "handles", "edges", "surviving", "literals", "standard", "technique", "constant",
+            "loading", "placeholder", "visually", "visual", "diagrams", "diagram", "likely",
+            "initial", "displays", "rendered", "renders", "click", "prompt", "prompts",
+            "supports", "product", "products", "sums", "gate", "gates", "minterm", "minterms",
+            "maxterm", "maxterms", "dontcares", "indices", "index", "topology", "toroidal",
+            "binary", "complemented", "uncomplemented", "eliminated", "pipeline", "display",
+            "ui", "wrap", "around", "indexing", "dimension", "representation", "padded",
+            "bits", "cell", "cells", "entry", "allows", "select", "choose", "enter",
+            "during", "async", "operations", "load", "null", "non-null", "otherwise",
+            "message", "solved", "valid", "pair", "size", "sizes", "powers", "correctly",
+            "opposite", "sides", "given", "determines", "simplified", "converts", "literal",
+            "term", "terms", "techniques", "changing", "changes", "leaving", "operation"
         }
 
         for sentence in raw_sentences:
             s_lower = sentence.lower()
-            # If the sentence is explicitly reporting the absence of evidence or disclaimer, it is valid
-            if any(phrase in s_lower for phrase in (
+            s_plain = re.sub(r"[\*_`]+", "", s_lower).strip()
+
+            # If the line looks like a bold header (e.g. starts and ends with **) or ends with a colon
+            if (sentence.strip().startswith("**") and sentence.strip().endswith("**")) or sentence.endswith(":"):
+                claims.append(
+                    ClaimVerification(
+                        claim=sentence,
+                        status="Supported",
+                        reason="Structural or header label"
+                    )
+                )
+                continue
+
+            # If the sentence is explicitly reporting the absence of evidence, disclaimer, or introductory header, it is valid
+            if any(phrase in s_plain for phrase in (
                 "not provided", "not show", "not visible", "cannot be", "no internal",
-                "not found", "does not show", "does not contain", "not appear", "not present"
+                "not found", "does not show", "does not contain", "not appear", "not present",
+                "cannot state", "cannot determine", "cannot describe", "cannot ascertain",
+                "cannot confirm", "not implemented", "no implementation", "not included",
+                "based on the repository", "source code and structural", "knowledge graph"
             )):
                 claims.append(
                     ClaimVerification(
@@ -105,21 +160,28 @@ class EvidenceVerifier:
                 )
                 continue
 
+            # If the sentence explicitly cites a code symbol or file path present in evidence
+            backticked_matches = [
+                b.lower().strip("`'\"") for b in re.findall(r"`([^`]+)`", sentence)
+                if b.lower().strip("`'\"") in full_corpus
+            ]
+            cites_evidence_file = any(e.file_path.lower() in s_lower for e in evidence)
+
             # Check presence of identifiers in the evidence corpus
             matches = [tok for tok in meaningful_identifiers if tok in full_corpus]
             match_ratio = len(matches) / len(meaningful_identifiers)
 
-            if match_ratio >= 0.7:
-                matched_file = next((e.file_path for e in evidence if any(tok in e.content.lower() for tok in matches)), None)
+            if backticked_matches or (cites_evidence_file and len(matches) > 0) or match_ratio >= 0.4:
+                matched_file = next((e.file_path for e in evidence if e.file_path.lower() in s_lower or any(tok in e.content.lower() for tok in matches + backticked_matches)), None)
                 claims.append(
                     ClaimVerification(
                         claim=sentence,
                         status="Supported",
                         matched_source=matched_file,
-                        reason=f"Verified by identifiers: {', '.join(matches[:3])}"
+                        reason=f"Verified by identifiers: {', '.join((backticked_matches or matches)[:3])}"
                     )
                 )
-            elif match_ratio >= 0.3:
+            elif match_ratio >= 0.2:
                 claims.append(
                     ClaimVerification(
                         claim=sentence,

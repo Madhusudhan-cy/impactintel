@@ -111,6 +111,31 @@ class GitHubAppService:
             })
         return repos
 
+    def get_commit_files(self, owner: str, repo: str, commit_sha: str, installation_id: Optional[int] = None) -> List[str]:
+        """
+        Retrieve the list of file paths changed in a specific commit.
+        Returns a deduplicated list of relative file path strings.
+        """
+        headers = {"Accept": "application/vnd.github+json"}
+        if installation_id:
+            token = self.get_installation_access_token(installation_id)
+            headers["Authorization"] = f"Bearer {token}"
+
+        url = f"{self.base_url}/repos/{owner}/{repo}/commits/{commit_sha}"
+        changed_paths: List[str] = []
+        try:
+            with httpx.Client(timeout=10.0) as client:
+                response = client.get(url, headers=headers)
+                response.raise_for_status()
+                data = response.json()
+                for f in data.get("files", []):
+                    fp = f.get("filename")
+                    if fp:
+                        changed_paths.append(fp)
+        except Exception:
+            pass
+        return list(dict.fromkeys(changed_paths))  # deduplicate, preserve order
+
     def get_pull_request_files(self, owner: str, repo: str, pull_number: int, installation_id: Optional[int] = None) -> List[Dict[str, Any]]:
         """
         Retrieve list of changed files for a Pull Request with their patch/status.

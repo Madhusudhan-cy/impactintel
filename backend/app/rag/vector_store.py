@@ -193,7 +193,12 @@ class VectorRetriever:
         embedder: Optional[BaseEmbedder] = None,
         dim: int = 384
     ) -> None:
-        """Persist code chunks and their embeddings into the PostgreSQL database."""
+        """Persist code chunks and their embeddings into the PostgreSQL database.
+
+        For existing chunks (same chunk_id), ALL fields are updated — including content,
+        line numbers, and commit_sha — so that changes from new commits are reflected
+        immediately in the chatbot's retrieval results.
+        """
         emb_engine = embedder or get_default_embedder()
         for c in chunks:
             repr_text = f"{c.symbol_name or ''} {c.file_path} {c.content}"
@@ -220,10 +225,42 @@ class VectorRetriever:
                 )
                 db.add(rec)
             else:
-                # Update existing record if embedding model changed or content updated
+                # Update ALL fields so that changed files after a new commit are reflected
+                rec.file_path = c.file_path
+                rec.language = c.language
+                rec.symbol_name = c.symbol_name
+                rec.symbol_type = c.symbol_type
+                rec.start_line = c.start_line
+                rec.end_line = c.end_line
+                rec.content = c.content
+                rec.commit_sha = c.commit_sha
+                rec.associated_node_id = c.associated_node_id
+                rec.parent_file = c.parent_file
+                rec.imports = c.imports
                 rec.embedding_model = emb_engine.model_name
                 rec.embedding = emb
         db.commit()
+
+    @staticmethod
+    def delete_chunks_for_files(db: Session, repository_id: int, file_paths: List[str]) -> int:
+        """Delete all chunk records for a set of changed file paths in a repository.
+
+        Called before re-indexing changed files so stale chunks (e.g. deleted symbols
+        or relocated functions) are not left behind in the database.
+        Returns the number of records deleted.
+        """
+        if not file_paths:
+            return 0
+        deleted = (
+            db.query(CodeChunkRecord)
+            .filter(
+                CodeChunkRecord.repository_id == repository_id,
+                CodeChunkRecord.file_path.in_(file_paths)
+            )
+            .delete(synchronize_session=False)
+        )
+        db.commit()
+        return deleted
 
     @staticmethod
     def load_chunks_from_db(db: Session, repository_id: int) -> List[CodeChunk]:

@@ -8,6 +8,8 @@
 id_rsa*
 cred*.txt
 ngrok
+*.txt
+*.pdf
 
 # SQLite databases & Local stores
 *.db

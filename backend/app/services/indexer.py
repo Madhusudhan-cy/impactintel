@@ -62,4 +62,16 @@ class RepositoryIndexer:
             status="INDEXED"
         )
 
+        # 5. Extract semantic code chunks and persist them to DB for RAG Hybrid retrieval & vector search
+        try:
+            from app.rag.chunker import CodeChunker
+            from app.rag.vector_store import VectorRetriever
+            chunker = CodeChunker(extractor=self.extractor)
+            chunks = chunker.chunk_repository(directory_path, repository_id=repo.id, commit_sha=commit_sha)
+            if chunks:
+                VectorRetriever.save_chunks_to_db(db, repo.id, chunks)
+                logger.info("Persisted %d code chunks for repository %s", len(chunks), full_name)
+        except Exception as e:
+            logger.error("Failed to chunk and save repository %s: %s", full_name, e, exc_info=True)
+
         return commit_index

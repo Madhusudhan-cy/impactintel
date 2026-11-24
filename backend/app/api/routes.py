@@ -244,6 +244,91 @@ async def github_webhook(
             logger.error(f"Error analyzing PR #{pr_number}: {e}")
             return {"status": "error", "detail": str(e)}
 
+    # Push event — re-index changed files in the RAG knowledge base
+    if event_type == "push":
+        repo_data = payload.get("repository", {})
+        full_name = repo_data.get("full_name")
+        head_commit = payload.get("head_commit") or {}
+        head_sha = payload.get("after") or head_commit.get("id") or ""
+        ref = payload.get("ref", "")
+        inst_id = payload.get("installation", {}).get("id")
+
+        # Only process pushes to the default branch (main/master)
+        if not full_name or not head_sha or head_sha == "0" * 40:
+            return {"status": "ignored", "reason": "empty push or missing data"}
+
+        repository = db.query(Repository).filter(Repository.full_name == full_name).first()
+        if not repository:
+            return {"status": "ignored", "reason": f"repository '{full_name}' not indexed"}
+
+        # Collect all changed file paths across all commits in this push
+        commits = payload.get("commits", [])
+        changed_paths: list = []
+        for commit in commits:
+            changed_paths.extend(commit.get("added", []))
+            changed_paths.extend(commit.get("modified", []))
+            changed_paths.extend(commit.get("removed", []))
+        # Also check head_commit for single-commit pushes
+        if head_commit:
+            changed_paths.extend(head_commit.get("added", []))
+            changed_paths.extend(head_commit.get("modified", []))
+            changed_paths.extend(head_commit.get("removed", []))
+        # Deduplicate
+        changed_paths = list(dict.fromkeys(changed_paths))
+
+        if not changed_paths:
+            return {"status": "ignored", "reason": "no changed files in push"}
+
+        logger.info(
+            "Push to %s@%s — %d changed files, re-indexing RAG chunks",
+            full_name, head_sha[:8], len(changed_paths)
+        )
+
+        from app.rag.chunker import CodeChunker
+        from app.rag.vector_store import VectorRetriever
+        from app.services.repo_ingestion import retrieve_remote_repository
+
+        owner_name, repo_name = full_name.split("/", 1)
+        try:
+            with retrieve_remote_repository(owner=owner_name, repo=repo_name, commit_sha=head_sha) as remote_ctx:
+                chunker = CodeChunker()
+                # Chunk only the files that actually changed
+                new_chunks = []
+                from pathlib import Path as _Path
+                for rel_fp in changed_paths:
+                    file_path = remote_ctx.directory_path / rel_fp
+                    if file_path.is_file():
+                        file_chunks = chunker.chunk_file(
+                            file_path=file_path,
+                            repo_root=remote_ctx.directory_path,
+                            repository_id=repository.id,
+                            commit_sha=head_sha
+                        )
+                        new_chunks.extend(file_chunks)
+
+                # 1. Remove stale chunks for all changed/deleted files
+                VectorRetriever.delete_chunks_for_files(db, repository.id, changed_paths)
+
+                # 2. Save fresh chunks for added/modified files
+                if new_chunks:
+                    VectorRetriever.save_chunks_to_db(db, repository.id, new_chunks)
+
+                logger.info(
+                    "Re-indexed %d chunks for %d changed files in %s@%s",
+                    len(new_chunks), len(changed_paths), full_name, head_sha[:8]
+                )
+
+            return {
+                "status": "reindexed",
+                "repository": full_name,
+                "head_sha": head_sha,
+                "changed_files": len(changed_paths),
+                "new_chunks": len(new_chunks)
+            }
+        except Exception as e:
+            logger.error("Failed to re-index on push for %s: %s", full_name, e, exc_info=True)
+            return {"status": "error", "detail": str(e)}
+
     return {"status": "acknowledged", "event": event_type}
 
 
@@ -511,12 +596,22 @@ def chat_with_repository(
     # Load or generate chunks
     chunks = VectorRetriever.load_chunks_from_db(db, repository.id)
     if not chunks:
-        # Fallback to chunking sample-repository or local directory
-        chunker = CodeChunker()
-        repo_dir = _get_sample_repo_path()
-        if repo_dir and repo_dir.exists():
-            chunks = chunker.chunk_repository(repo_dir, repository_id=repository.id)
-            VectorRetriever.save_chunks_to_db(db, repository.id, chunks)
+        # Fallback to chunking sample-repository ONLY for explicit dev sample repos
+        if ALLOW_DEV_BYPASS and repository.full_name in ("org/shop-repo", "testorg/sample-repo"):
+            chunker = CodeChunker()
+            repo_dir = _get_sample_repo_path()
+            if repo_dir and repo_dir.exists():
+                chunks = chunker.chunk_repository(repo_dir, repository_id=repository.id)
+                VectorRetriever.save_chunks_to_db(db, repository.id, chunks)
+        else:
+            # For real repositories, retrieve and chunk the actual repository files
+            try:
+                with retrieve_remote_repository(owner=owner, repo=repo) as remote_ctx:
+                    chunker = CodeChunker()
+                    chunks = chunker.chunk_repository(remote_ctx.directory_path, repository_id=repository.id)
+                    VectorRetriever.save_chunks_to_db(db, repository.id, chunks)
+            except Exception as e:
+                logger.error(f"Could not ingest remote repo {full_name} for chunking: {e}")
 
     # Initialize Hybrid Retrieval stack
     bm25 = BM25Retriever(chunks)

@@ -1,4 +1,5 @@
 import logging
+import time
 from typing import List, Dict, Any, Optional
 import httpx
 
@@ -73,14 +74,14 @@ class AnswerGenerator:
             "You answer questions about the repository codebase using ONLY the provided code evidence and structural graph relationships.\n"
             "Guidelines:\n"
             "1. Answer clearly, accurately, and directly address the user's question.\n"
-            "2. Mention the specific file paths and line ranges where functions/classes/components are defined.\n"
+            "2. Explicitly mention the full repository file paths (e.g. `src/services/paymentService.js`) and line ranges from the evidence headers where functions/classes/components are defined or imported.\n"
             "3. If relevant, explain callers, dependencies, or connected tests shown in the graph context.\n"
             "4. Do NOT hallucinate or speculate about files or functions not present in the evidence.\n"
             "5. Format your response cleanly using GitHub-flavored Markdown."
         )
 
         evidence_blocks = []
-        for idx, e in enumerate(evidence, 1):
+        for idx, e in enumerate(evidence[:5], 1):
             block = [f"### Evidence [{idx}]: `{e.file_path}` (Lines {e.start_line}-{e.end_line})"]
             if e.symbol_name:
                 block.append(f"Symbol: {e.symbol_type} `{e.symbol_name}`")
@@ -90,7 +91,8 @@ class AnswerGenerator:
                 node = ctx.get("node_id", "")
                 direction = ctx.get("direction", "")
                 block.append(f"Graph Relation: {direction} ({rel}) with `{node}`")
-            block.append(f"```{e.language or 'javascript'}\n{e.content}\n```")
+            truncated_content = e.content[:1000] if len(e.content) > 1000 else e.content
+            block.append(f"```{e.language or 'javascript'}\n{truncated_content}\n```")
             evidence_blocks.append("\n".join(block))
 
         evidence_str = "\n\n".join(evidence_blocks)
@@ -117,18 +119,54 @@ class AnswerGenerator:
             "Authorization": f"Bearer {self.groq_api_key}",
             "Content-Type": "application/json"
         }
-        payload = {
-            "model": self.groq_model,
-            "messages": messages,
-            "temperature": 0.2,
-            "max_tokens": 1024
-        }
 
-        with httpx.Client(timeout=25.0) as client:
-            resp = client.post(url, headers=headers, json=payload)
-            resp.raise_for_status()
-            data = resp.json()
-            return data["choices"][0]["message"]["content"]
+        # Candidate models to try in order (fallback to openai/gpt-oss if primary model hits rate limit or error)
+        candidate_models = []
+        for m in [self.groq_model, "openai/gpt-oss-120b", "openai/gpt-oss-20b"]:
+            if m and m not in candidate_models:
+                candidate_models.append(m)
+
+        last_error = None
+        for model in candidate_models:
+            payload = {
+                "model": model,
+                "messages": messages,
+                "temperature": 0.2,
+                "max_tokens": 512
+            }
+            try:
+                with httpx.Client(timeout=25.0) as client:
+                    resp = client.post(url, headers=headers, json=payload)
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        return data["choices"][0]["message"]["content"]
+                    elif resp.status_code in (429, 500, 502, 503, 504):
+                        logger.warning(
+                            "Groq model '%s' returned HTTP %d: %s; falling back to next candidate model...",
+                            model, resp.status_code, resp.text[:120]
+                        )
+                        last_error = httpx.HTTPStatusError(
+                            f"HTTP {resp.status_code}: {resp.text}",
+                            request=resp.request,
+                            response=resp
+                        )
+                        time.sleep(0.5)
+                        continue
+                    else:
+                        resp.raise_for_status()
+            except httpx.HTTPStatusError as e:
+                last_error = e
+                if e.response.status_code in (429, 500, 502, 503, 504):
+                    continue
+                raise
+            except Exception as e:
+                last_error = e
+                logger.warning("Groq call failed with model '%s': %s; trying next candidate...", model, e)
+                continue
+
+        if last_error:
+            raise last_error
+        raise RuntimeError("No Groq candidate models succeeded.")
 
     def _call_local_llm(
         self,
