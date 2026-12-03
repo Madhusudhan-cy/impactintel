@@ -31,7 +31,8 @@ class EvidenceVerifier:
     def verify_answer(
         self,
         answer: str,
-        evidence: List[FusedEvidence]
+        evidence: List[FusedEvidence],
+        graph: Any = None,
     ) -> VerificationResult:
         if not answer.strip():
             return VerificationResult(
@@ -49,6 +50,16 @@ class EvidenceVerifier:
             if e.graph_context:
                 graph_relationships.append(f"{e.graph_context.get('node_id', '')} {e.graph_context.get('statement', '')}".lower())
         full_corpus = evidence_corpus + " " + " ".join(graph_relationships)
+
+        # Build valid file set from CodeKnowledgeGraph (when supplied) + retrieved evidence
+        valid_graph_files = set()
+        if graph is not None:
+            for nid, data in graph.nodes(data=True):
+                fpath = (data.get("path") or nid).split("::")[0].lower()
+                if fpath:
+                    valid_graph_files.add(fpath)
+        evidence_files = {e.file_path.lower() for e in evidence if e.file_path}
+        known_files = valid_graph_files | evidence_files
 
         # 1. Strip fenced code blocks before extracting claims
         text_no_code = re.sub(r"```[\s\S]*?```", "", answer)
@@ -108,7 +119,23 @@ class EvidenceVerifier:
             "during", "async", "operations", "load", "null", "non-null", "otherwise",
             "message", "solved", "valid", "pair", "size", "sizes", "powers", "correctly",
             "opposite", "sides", "given", "determines", "simplified", "converts", "literal",
-            "term", "terms", "techniques", "changing", "changes", "leaving", "operation"
+            "term", "terms", "techniques", "changing", "changes", "leaving", "operation",
+            "pull", "request", "requests", "modified", "added", "removed", "affected",
+            "impact", "impacted", "blast", "radius", "changed", "branch", "commit", "commits",
+            "depth", "direct", "transitive", "upstream", "downstream", "covered", "connected",
+            "unmapped", "analyzed", "completed", "total", "cited", "below", "above", "here",
+            "there", "none", "zero", "markdown", "python", "javascript", "typescript",
+            "fastapi", "react", "route", "routes", "endpoint", "endpoints", "currently",
+            "listed", "include", "includes", "including", "between", "within", "across",
+            "without", "related", "files", "functions", "classes", "tests", "components",
+            "references", "located", "triggers", "defines",
+            "parameterized", "hardcoded", "observations", "notable", "invoked",
+            "synchronous", "asynchronous", "indicates", "provider", "attempt",
+            "persists", "records", "failures", "utilities", "actually", "inside",
+            "despite", "contact", "plain", "immediately", "three", "places",
+            "production", "step", "steps", "core", "endpoint", "receives",
+            "validates", "formatting", "displays", "completing", "cycle", "wrapper",
+            "helpers", "modules", "business", "classic", "layered", "modest", "healthy"
         }
 
         for sentence in raw_sentences:
@@ -122,6 +149,31 @@ class EvidenceVerifier:
                         claim=sentence,
                         status="Supported",
                         reason="Structural or header label"
+                    )
+                )
+                continue
+
+            # Validate any explicit file paths cited in the sentence against graph & evidence
+            # Ignore absence-of-evidence disclaimers which naturally mention hypothetical/missing files
+            is_absence_disclaimer = any(phrase in s_plain for phrase in (
+                "not provided", "not show", "not visible", "cannot be", "no internal",
+                "not found", "does not show", "does not contain", "not appear", "not present",
+                "does not exist", "do not exist", "not used"
+            ))
+            cited_paths = re.findall(r"(?:[a-zA-Z0-9_.-]+/)+[a-zA-Z0-9_.-]+\.[a-zA-Z0-9]+", sentence)
+            hallucinated_paths = [
+                cp for cp in cited_paths
+                if not is_absence_disclaimer
+                and cp.lower() not in known_files
+                and cp.lower() not in full_corpus
+            ]
+            if hallucinated_paths:
+                unsupported.append(sentence)
+                claims.append(
+                    ClaimVerification(
+                        claim=sentence,
+                        status="Unsupported",
+                        reason=f"Cited file path(s) not found in graph or evidence: {', '.join(hallucinated_paths)}"
                     )
                 )
                 continue

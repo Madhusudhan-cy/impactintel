@@ -10,7 +10,7 @@ import {
 } from 'lucide-react';
 import PrathikshaAvatar from './PrathikshaAvatar';
 
-function FormattedText({ content = '' }) {
+export function FormattedText({ content = '' }) {
   const codeBlockRegex = /```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g;
   const parts = [];
   let lastIndex = 0;

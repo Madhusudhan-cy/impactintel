@@ -43,13 +43,24 @@ class PullRequestImpactService:
         # 1. Fetch repository record
         repo = RepositoryStore.get_or_create_repository(db, full_name, default_branch=base_branch)
 
-        # 2. Retrieve base branch's stored Code Knowledge Graph
+        # 2. Retrieve base branch's stored Code Knowledge Graph (fallback to latest branch/repo graph for historical PRs)
         ckg, commit_index = RepositoryStore.load_graph(
             db=db,
             repository_id=repo.id,
-            commit_sha=base_commit_sha if base_commit_sha != "HEAD" else None,
+            commit_sha=base_commit_sha if base_commit_sha and base_commit_sha != "HEAD" else None,
             branch=base_branch
         )
+        if not ckg or not commit_index:
+            ckg, commit_index = RepositoryStore.load_graph(
+                db=db,
+                repository_id=repo.id,
+                branch=base_branch
+            )
+        if not ckg or not commit_index:
+            ckg, commit_index = RepositoryStore.load_graph(
+                db=db,
+                repository_id=repo.id
+            )
 
         if not ckg or not commit_index:
             raise ValueError(

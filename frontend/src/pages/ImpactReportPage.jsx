@@ -1,6 +1,8 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo } from 'react';
 import { useParams, useNavigate, useOutletContext } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
+import ReactFlow, { Background, Controls, MiniMap, Handle, Position } from 'reactflow';
+import 'reactflow/dist/style.css';
 import { pullRequestsApi } from '../api/pullRequests';
 import Header from '../components/common/Header';
 import Badge from '../components/common/Badge';
@@ -13,6 +15,44 @@ import {
   ChevronRight,
   GitBranch,
 } from 'lucide-react';
+
+function PRImpactNode({ data }) {
+  const roleStyles = {
+    changed: 'border-amber-400 bg-amber-50/70',
+    affected: 'border-rose-400 bg-white',
+    test: 'border-[#16B89A] bg-[#DDF7EF]/50',
+  };
+  const badgeStyles = {
+    changed: 'bg-amber-100 text-amber-800',
+    affected: 'bg-rose-100 text-rose-700',
+    test: 'bg-[#DDF7EF] text-[#087F70]',
+  };
+  const role = data.role || 'affected';
+  return (
+    <div className={`px-3 py-2 rounded-xl border-2 shadow-sm min-w-[190px] max-w-[260px] ${roleStyles[role] || roleStyles.affected}`}>
+      <Handle type="target" position={Position.Left} className="w-2 h-2 !bg-[#16B89A] !border-white" />
+      <div className="flex items-center justify-between gap-2 mb-1">
+        <span className={`text-[9px] font-mono uppercase font-bold px-1.5 py-0.5 rounded ${badgeStyles[role] || badgeStyles.affected}`}>
+          {data.badge || role}
+        </span>
+        {data.depth ? (
+          <span className="text-[9px] font-mono text-[#6B818B]">depth {data.depth}</span>
+        ) : null}
+      </div>
+      <div className="font-mono text-xs font-bold text-[#172B35] truncate" title={data.label}>
+        {data.label}
+      </div>
+      {data.sublabel && (
+        <div className="text-[10px] text-[#6B818B] font-mono truncate mt-0.5" title={data.sublabel}>
+          {data.sublabel}
+        </div>
+      )}
+      <Handle type="source" position={Position.Right} className="w-2 h-2 !bg-[#55BDEB] !border-white" />
+    </div>
+  );
+}
+
+const prNodeTypes = { prNode: PRImpactNode };
 
 export default function ImpactReportPage() {
   const { repoId, prNumber } = useParams();
@@ -41,6 +81,155 @@ export default function ImpactReportPage() {
       }
     });
   });
+
+  // Build PR Blast-Radius Graph nodes & edges for ReactFlow
+  const { prGraphNodes, prGraphEdges } = useMemo(() => {
+    const nodeMap = new Map();
+    const edgeMap = new Map();
+
+    // 1. Changed Files column (x = 40)
+    changedFiles.forEach((cf, idx) => {
+      const fname = cf?.filename || cf;
+      if (!fname) return;
+      if (!nodeMap.has(fname)) {
+        nodeMap.set(fname, {
+          id: fname,
+          type: 'prNode',
+          data: {
+            label: fname.split('/').pop(),
+            sublabel: fname,
+            role: 'changed',
+            badge: 'Changed File',
+          },
+          position: { x: 40, y: 40 + idx * 105 },
+        });
+      }
+    });
+
+    // 2. Affected Components columns by depth (x = 40 + depth * 310)
+    const depthCounts = {};
+    affectedComponents.forEach((comp) => {
+      const compId = comp.component || comp.node_id || comp.file_path;
+      if (!compId) return;
+      const depth = comp.depth || 1;
+      const countAtDepth = depthCounts[depth] || 0;
+      depthCounts[depth] = countAtDepth + 1;
+
+      if (!nodeMap.has(compId)) {
+        nodeMap.set(compId, {
+          id: compId,
+          type: 'prNode',
+          data: {
+            label: compId.split('::').pop(),
+            sublabel: comp.file_path || comp.file || compId,
+            role: 'affected',
+            badge: comp.type || comp.entity_type || 'Affected',
+            depth,
+          },
+          position: { x: 40 + depth * 310, y: 40 + countAtDepth * 105 },
+        });
+      }
+
+      // Connect steps along dependency_path / path
+      const pathSteps = comp.path || comp.dependency_path || [];
+      for (let i = 0; i < pathSteps.length - 1; i++) {
+        const src = pathSteps[i];
+        const tgt = pathSteps[i + 1];
+        if (!nodeMap.has(src)) {
+          nodeMap.set(src, {
+            id: src,
+            type: 'prNode',
+            data: {
+              label: src.split('::').pop(),
+              sublabel: src.split('::')[0],
+              role: i === 0 ? 'changed' : 'affected',
+              badge: i === 0 ? 'Changed' : 'Impact',
+            },
+            position: { x: 40 + i * 310, y: 40 + nodeMap.size * 85 },
+          });
+        }
+        if (!nodeMap.has(tgt)) {
+          nodeMap.set(tgt, {
+            id: tgt,
+            type: 'prNode',
+            data: {
+              label: tgt.split('::').pop(),
+              sublabel: tgt.split('::')[0],
+              role: 'affected',
+              badge: 'Affected',
+              depth: i + 1,
+            },
+            position: { x: 40 + (i + 1) * 310, y: 40 + nodeMap.size * 85 },
+          });
+        }
+        const eid = `pr_edge_${src}_${tgt}`;
+        if (!edgeMap.has(eid)) {
+          edgeMap.set(eid, {
+            id: eid,
+            source: src,
+            target: tgt,
+            animated: true,
+            label: 'impacts',
+            style: { stroke: '#F43F5E', strokeWidth: 1.6 },
+            labelStyle: { fill: '#E11D48', fontSize: 9, fontFamily: 'monospace' },
+          });
+        }
+      }
+
+      // Fallback edge if no path array was present
+      if (pathSteps.length < 2 && changedFiles.length > 0) {
+        const firstChanged = changedFiles[0]?.filename || changedFiles[0];
+        if (firstChanged && firstChanged !== compId) {
+          const eid = `pr_edge_${firstChanged}_${compId}`;
+          if (!edgeMap.has(eid)) {
+            edgeMap.set(eid, {
+              id: eid,
+              source: firstChanged,
+              target: compId,
+              animated: true,
+              label: 'impacts',
+              style: { stroke: '#F43F5E', strokeWidth: 1.6 },
+            });
+          }
+        }
+      }
+
+      // 3. Connected Tests column
+      const maxDepth = Math.max(1, ...affectedComponents.map((c) => c.depth || 1));
+      (comp.related_tests || []).forEach((testId) => {
+        if (!nodeMap.has(testId)) {
+          const tIdx = relatedTests.indexOf(testId);
+          nodeMap.set(testId, {
+            id: testId,
+            type: 'prNode',
+            data: {
+              label: testId.split('::').pop(),
+              sublabel: testId.split('::')[0],
+              role: 'test',
+              badge: 'Test Suite',
+            },
+            position: { x: 40 + (maxDepth + 1) * 310, y: 40 + Math.max(0, tIdx) * 105 },
+          });
+        }
+        const teid = `pr_test_${compId}_${testId}`;
+        if (!edgeMap.has(teid)) {
+          edgeMap.set(teid, {
+            id: teid,
+            source: compId,
+            target: testId,
+            label: 'tested_by',
+            style: { stroke: '#16B89A', strokeWidth: 1.5, strokeDasharray: '4 3' },
+            labelStyle: { fill: '#087F70', fontSize: 9, fontFamily: 'monospace' },
+          });
+        }
+      });
+    });
+
+    return {
+      prGraphNodes: Array.from(nodeMap.values()),
+      prGraphEdges: Array.from(edgeMap.values()),
+    };
+  }, [changedFiles, affectedComponents, relatedTests]);
 
   return (
     <div className="flex-1 flex flex-col min-w-0 bg-[#F5FAFA]">
@@ -74,14 +263,28 @@ export default function ImpactReportPage() {
             </div>
           </div>
 
-          <div className="text-left sm:text-right shrink-0 bg-[#F5FAFA] sm:bg-transparent p-3 sm:p-0 rounded-lg border border-[#E1ECEE] sm:border-none">
-            <div className="text-2xl sm:text-3xl font-extrabold text-rose-600 font-mono">
-              {analysis?.total_affected || affectedComponents.length || 0}
+            <div className="text-left sm:text-right shrink-0 bg-[#F5FAFA] sm:bg-transparent p-3 sm:p-0 rounded-lg border border-[#E1ECEE] sm:border-none flex flex-col sm:items-end gap-2">
+              <div>
+                <div className="text-2xl sm:text-3xl font-extrabold text-rose-600 font-mono">
+                  {analysis?.total_affected || affectedComponents.length || 0}
+                </div>
+                <div className="text-[10px] text-[#6B818B] uppercase font-mono tracking-wider font-bold">
+                  Affected Components
+                </div>
+              </div>
+              <button
+                onClick={() =>
+                  navigate(
+                    `/repositories/${encodeURIComponent(decodedRepo)}/chat?q=${encodeURIComponent(
+                      `Explain PR #${analysis?.pr_number || prNumber}, all affected files, and cite relevant code`
+                    )}`
+                  )
+                }
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#16B89A] hover:bg-[#087F70] text-white text-xs font-semibold shadow-sm transition-all cursor-pointer"
+              >
+                <span>Ask AI about PR #{analysis?.pr_number || prNumber}</span>
+              </button>
             </div>
-            <div className="text-[10px] text-[#6B818B] uppercase font-mono tracking-wider font-bold">
-              Affected Components
-            </div>
-          </div>
         </div>
 
         {/* Impact Summary Cards */}
@@ -117,6 +320,7 @@ export default function ImpactReportPage() {
         <div className="border-b border-[#E1ECEE] flex items-center gap-5 text-xs font-semibold overflow-x-auto">
           {[
             { id: 'affected', label: `Affected Components (${affectedComponents.length})`, icon: ShieldAlert },
+            { id: 'graph', label: `Blast Radius Graph (${prGraphNodes.length})`, icon: GitPullRequest },
             { id: 'paths', label: 'Transitive Causal Paths', icon: Network },
             { id: 'tests', label: `Suggested Tests (${relatedTests.length})`, icon: TestTube },
             { id: 'files', label: `Changed Files (${changedFiles.length})`, icon: FileCode },
@@ -211,7 +415,41 @@ export default function ImpactReportPage() {
           </div>
         )}
 
-        {/* Tab 2: Transitive Causal Paths */}
+        {/* Tab 2: PR Blast-Radius Visual Graph */}
+        {activeTab === 'graph' && (
+          <div className="rounded-xl bg-white border border-[#E1ECEE] shadow-card overflow-hidden">
+            <div className="px-4 py-3 border-b border-[#E1ECEE] flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="font-bold text-[#172B35]">
+                PR #{analysis?.pr_number || prNumber} Blast-Radius Dependency Graph
+              </div>
+              <div className="flex items-center gap-3 text-[11px] font-mono text-[#6B818B]">
+                <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-sm bg-amber-400"></span>Changed</span>
+                <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-sm bg-rose-400"></span>Affected</span>
+                <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-sm bg-[#16B89A]"></span>Tests</span>
+              </div>
+            </div>
+            {prGraphNodes.length > 0 ? (
+              <div className="h-[460px] w-full bg-[#F5FAFA]">
+                <ReactFlow
+                  nodes={prGraphNodes}
+                  edges={prGraphEdges}
+                  nodeTypes={prNodeTypes}
+                  fitView
+                >
+                  <Background color="#BAEFE2" gap={20} size={1} />
+                  <Controls />
+                  <MiniMap nodeColor={() => '#16B89A'} />
+                </ReactFlow>
+              </div>
+            ) : (
+              <div className="text-center py-12 text-xs text-[#6B818B] font-mono">
+                No graph nodes available for this Pull Request.
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Tab 3: Transitive Causal Paths */}
         {activeTab === 'paths' && (
           <div className="p-4 rounded-xl bg-white border border-[#E1ECEE] shadow-card space-y-3">
             <h3 className="text-xs font-bold text-[#172B35]">Transitive Dependency Blast Radius Flow</h3>

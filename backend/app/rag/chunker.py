@@ -26,6 +26,21 @@ class CodeChunk(BaseModel):
     parent_file: str
     imports: List[str] = Field(default_factory=list)
     extractor: str = "ast"
+    embedding: Optional[List[float]] = Field(default=None, exclude=True)
+    embedding_model: Optional[str] = Field(default=None, exclude=True)
+
+
+def format_contextual_chunk_text(chunk: CodeChunk) -> str:
+    """
+    Prepend structured contextual metadata (file path, language, symbol, imports)
+    to chunk content prior to lexical (BM25) or vector indexing (Contextual Retrieval).
+    """
+    parts = [f"File: {chunk.file_path}", f"Language: {chunk.language}"]
+    if chunk.symbol_name:
+        parts.append(f"Symbol: {chunk.symbol_type} {chunk.symbol_name}")
+    if chunk.imports:
+        parts.append(f"Imports: {', '.join(chunk.imports[:8])}")
+    return f"[{' | '.join(parts)}]\n{chunk.content}"
 
 
 class CodeChunker:
@@ -59,13 +74,22 @@ class CodeChunker:
         chunks: List[CodeChunk] = []
 
         # Determine language and run appropriate AST extractor
-        is_python = file_path.suffix.lower() == ".py"
+        ext_lower = file_path.suffix.lower()
+        is_python = ext_lower == ".py"
+        from app.core.config import SUPPORTED_JS_TS_EXTENSIONS
+        is_js_ts = ext_lower in SUPPORTED_JS_TS_EXTENSIONS
         if is_python:
             nodes, edges, imports, calls = self.extractor.py_extractor.extract_file(file_path, repo_root)
             lang = "python"
-        else:
+        elif is_js_ts:
             nodes, edges, imports, calls = self.extractor.js_extractor.extract_file(file_path, repo_root)
-            lang = "typescript" if file_path.suffix.lower() in (".ts", ".tsx") else "javascript"
+            lang = "typescript" if ext_lower in (".ts", ".tsx") else "javascript"
+        elif self.extractor.generic_extractor.supports_extension(ext_lower):
+            nodes, edges, imports, calls = self.extractor.generic_extractor.extract_file(file_path, repo_root)
+            from app.extractors.generic.parser import EXTENSION_LANGUAGE_MAP
+            lang = EXTENSION_LANGUAGE_MAP.get(ext_lower, ("unknown", "unknown"))[1]
+        else:
+            return []
 
         imported_specifiers = [i.raw_specifier for i in imports]
 
@@ -177,8 +201,8 @@ class CodeChunker:
         repo_root = Path(repo_root).resolve()
         all_chunks: List[CodeChunk] = []
 
-        from app.core.config import SUPPORTED_JS_TS_EXTENSIONS, IGNORED_DIRECTORIES
-        supported_exts = SUPPORTED_JS_TS_EXTENSIONS.union({".py"})
+        from app.core.config import ALL_SUPPORTED_EXTENSIONS, IGNORED_DIRECTORIES
+        supported_exts = ALL_SUPPORTED_EXTENSIONS
 
         for file_path in repo_root.rglob("*"):
             if not file_path.is_file():

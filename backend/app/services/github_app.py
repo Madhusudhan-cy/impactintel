@@ -136,6 +136,40 @@ class GitHubAppService:
             pass
         return list(dict.fromkeys(changed_paths))  # deduplicate, preserve order
 
+    def list_pull_requests(
+        self,
+        owner: str,
+        repo: str,
+        state: str = "all",
+        installation_id: Optional[int] = None,
+        per_page: int = 15
+    ) -> List[Dict[str, Any]]:
+        """
+        Retrieve Pull Requests for a repository from GitHub REST API.
+        """
+        headers = {"Accept": "application/vnd.github+json"}
+        if installation_id:
+            token = self.get_installation_access_token(installation_id)
+            headers["Authorization"] = f"Bearer {token}"
+        elif self.app_id and self.private_key:
+            try:
+                inst_id = self.get_repository_installation(owner, repo)
+                if inst_id:
+                    token = self.get_installation_access_token(inst_id)
+                    headers["Authorization"] = f"Bearer {token}"
+            except Exception:
+                pass
+
+        url = f"{self.base_url}/repos/{owner}/{repo}/pulls"
+        with httpx.Client(timeout=8.0) as client:
+            response = client.get(
+                url,
+                headers=headers,
+                params={"state": state, "per_page": per_page, "sort": "updated", "direction": "desc"}
+            )
+            response.raise_for_status()
+            return response.json()
+
     def get_pull_request_files(self, owner: str, repo: str, pull_number: int, installation_id: Optional[int] = None) -> List[Dict[str, Any]]:
         """
         Retrieve list of changed files for a Pull Request with their patch/status.

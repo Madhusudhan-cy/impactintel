@@ -140,7 +140,7 @@ describe('Detailed Pages Integration Tests', () => {
     await waitFor(() => {
       expect(screen.getAllByText('org/shop-repo').length).toBeGreaterThan(0);
       expect(screen.getByText('Inspect PRs')).toBeInTheDocument();
-      expect(screen.getByText('Ask AI Chat')).toBeInTheDocument();
+      expect(screen.getAllByText('Ask Prathiksha').length).toBeGreaterThanOrEqual(1);
       expect(screen.getByText('Graph Nodes')).toBeInTheDocument();
     });
   });

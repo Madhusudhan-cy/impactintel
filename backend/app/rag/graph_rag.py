@@ -76,18 +76,52 @@ class GraphRAGRetriever:
                     self.chunk_by_node[c.associated_node_id] = c
 
     def find_entity_nodes(self, query: str) -> List[str]:
-        """Match query terms against node IDs or symbol names in the graph."""
+        """
+        Match query terms against node IDs, symbol names, file basenames, and API routes.
+        Returns top-ranked matching nodes while avoiding tiny substring false positives.
+        """
+        import re
+        from pathlib import PurePosixPath
+        from app.rag.bm25 import tokenize_code
+
         query_lower = query.lower()
-        matched = []
+        query_tokens = set(tokenize_code(query_lower))
+        file_mentions = set(re.findall(r"[a-zA-Z0-9_./-]+\.[a-zA-Z0-9]+", query_lower))
+        route_mentions = set(re.findall(r"/[a-zA-Z0-9_/{}-]+", query_lower))
+
+        scored: List[Tuple[str, int]] = []
         for node_id, data in self.graph.nodes(data=True):
-            # Exact or substring match in node ID
+            nid_lower = node_id.lower()
+            ntype = data.get("type", "")
+            score = 0
+
             if "::" in node_id:
-                symbol = node_id.split("::", 1)[1].lower()
-                if symbol in query_lower or query_lower in symbol:
-                    matched.append(node_id)
-            elif node_id.lower() in query_lower:
-                matched.append(node_id)
-        return matched
+                file_part, symbol = nid_lower.split("::", 1)
+                short_sym = symbol.split(".")[-1]
+                if short_sym in query_tokens and len(short_sym) >= 3:
+                    score += 10
+                elif len(symbol) >= 4 and symbol in query_lower:
+                    score += 8
+                elif len(short_sym) >= 4 and short_sym in query_lower:
+                    score += 6
+                if file_part in query_lower or PurePosixPath(file_part).name in file_mentions:
+                    score += 4
+            elif ntype == "ApiRoute":
+                route_path = nid_lower.split(" ", 1)[-1] if " " in nid_lower else nid_lower
+                if nid_lower in query_lower or route_path in route_mentions or route_path in query_lower:
+                    score += 10
+            else:
+                basename = PurePosixPath(nid_lower).name
+                if nid_lower in query_lower:
+                    score += 9
+                elif basename in file_mentions or (len(basename) >= 4 and basename in query_lower):
+                    score += 7
+
+            if score > 0:
+                scored.append((node_id, score))
+
+        scored.sort(key=lambda x: x[1], reverse=True)
+        return [nid for nid, _ in scored[:8]]
 
     def retrieve_subgraph_context(
         self,
@@ -130,70 +164,92 @@ class GraphRAGRetriever:
             )
         )
 
-        # 1. Retrieve Upstream Dependents (Callers / Components that render / Handlers)
+        # 1. Retrieve Upstream Dependents (up to max_hops)
         if include_callers:
-            for pred in self.graph.predecessors(target_node_id):
-                edge_data = self.graph[pred][target_node_id]
-                rel_type = edge_data.get("type", "calls")
-                evidence = edge_data.get("evidence", [])
-                stmt = evidence[0]["statement"] if evidence and "statement" in evidence[0] else None
-                line = evidence[0]["line"] if evidence and "line" in evidence[0] else None
+            frontier = [target_node_id]
+            seen_up = {target_node_id}
+            for _hop in range(max(1, max_hops)):
+                next_frontier = []
+                for curr in frontier:
+                    for pred in self.graph.predecessors(curr):
+                        edge_data = self.graph[pred][curr]
+                        rel_type = edge_data.get("type", "calls")
+                        evidence = edge_data.get("evidence", [])
+                        stmt = evidence[0]["statement"] if evidence and "statement" in evidence[0] else None
+                        line = evidence[0]["line"] if evidence and "line" in evidence[0] else None
 
-                edge_key = (pred, target_node_id, rel_type)
-                if edge_key not in visited_edges:
-                    visited_edges.add(edge_key)
-                    direction = "test" if rel_type == "tests" else "caller"
-                    pred_type = self.graph.nodes.get(pred, {}).get("type", "Symbol")
-                    pred_path = self.graph.nodes.get(pred, {}).get("path", pred.split("::")[0])
-                    conf = edge_data.get("confidence", 1.0)
-                    results.append(
-                        GraphContextItem(
-                            node_id=pred,
-                            node_type=pred_type,
-                            file_path=pred_path,
-                            relation_type=rel_type,
-                            direction=direction,
-                            source_node=pred,
-                            target_node=target_node_id,
-                            statement=stmt,
-                            line=line,
-                            confidence=conf,
-                            evidence=evidence,
-                            chunk=self.chunk_by_node.get(pred)
-                        )
-                    )
+                        edge_key = (pred, curr, rel_type)
+                        if edge_key not in visited_edges:
+                            visited_edges.add(edge_key)
+                            direction = "test" if rel_type == "tests" else "caller"
+                            pred_type = self.graph.nodes.get(pred, {}).get("type", "Symbol")
+                            pred_path = self.graph.nodes.get(pred, {}).get("path", pred.split("::")[0])
+                            conf = edge_data.get("confidence", 1.0)
+                            results.append(
+                                GraphContextItem(
+                                    node_id=pred,
+                                    node_type=pred_type,
+                                    file_path=pred_path,
+                                    relation_type=rel_type,
+                                    direction=direction,
+                                    source_node=pred,
+                                    target_node=curr,
+                                    statement=stmt,
+                                    line=line,
+                                    confidence=conf,
+                                    evidence=evidence,
+                                    chunk=self.chunk_by_node.get(pred)
+                                )
+                            )
+                        if pred not in seen_up and rel_type != "defines":
+                            seen_up.add(pred)
+                            next_frontier.append(pred)
+                frontier = next_frontier[:10]
+                if not frontier:
+                    break
 
-        # 2. Retrieve Downstream Dependencies (What does this function/component call or use?)
+        # 2. Retrieve Downstream Dependencies (up to max_hops)
         if include_callees:
-            for succ in self.graph.successors(target_node_id):
-                edge_data = self.graph[target_node_id][succ]
-                rel_type = edge_data.get("type", "calls")
-                evidence = edge_data.get("evidence", [])
-                stmt = evidence[0]["statement"] if evidence and "statement" in evidence[0] else None
-                line = evidence[0]["line"] if evidence and "line" in evidence[0] else None
+            frontier = [target_node_id]
+            seen_down = {target_node_id}
+            for _hop in range(max(1, max_hops)):
+                next_frontier = []
+                for curr in frontier:
+                    for succ in self.graph.successors(curr):
+                        edge_data = self.graph[curr][succ]
+                        rel_type = edge_data.get("type", "calls")
+                        evidence = edge_data.get("evidence", [])
+                        stmt = evidence[0]["statement"] if evidence and "statement" in evidence[0] else None
+                        line = evidence[0]["line"] if evidence and "line" in evidence[0] else None
 
-                edge_key = (target_node_id, succ, rel_type)
-                if edge_key not in visited_edges:
-                    visited_edges.add(edge_key)
-                    succ_type = self.graph.nodes.get(succ, {}).get("type", "Symbol")
-                    succ_path = self.graph.nodes.get(succ, {}).get("path", succ.split("::")[0])
-                    conf = edge_data.get("confidence", 1.0)
-                    results.append(
-                        GraphContextItem(
-                            node_id=succ,
-                            node_type=succ_type,
-                            file_path=succ_path,
-                            relation_type=rel_type,
-                            direction="dependency",
-                            source_node=target_node_id,
-                            target_node=succ,
-                            statement=stmt,
-                            line=line,
-                            confidence=conf,
-                            evidence=evidence,
-                            chunk=self.chunk_by_node.get(succ)
-                        )
-                    )
+                        edge_key = (curr, succ, rel_type)
+                        if edge_key not in visited_edges:
+                            visited_edges.add(edge_key)
+                            succ_type = self.graph.nodes.get(succ, {}).get("type", "Symbol")
+                            succ_path = self.graph.nodes.get(succ, {}).get("path", succ.split("::")[0])
+                            conf = edge_data.get("confidence", 1.0)
+                            results.append(
+                                GraphContextItem(
+                                    node_id=succ,
+                                    node_type=succ_type,
+                                    file_path=succ_path,
+                                    relation_type=rel_type,
+                                    direction="dependency",
+                                    source_node=curr,
+                                    target_node=succ,
+                                    statement=stmt,
+                                    line=line,
+                                    confidence=conf,
+                                    evidence=evidence,
+                                    chunk=self.chunk_by_node.get(succ)
+                                )
+                            )
+                        if succ not in seen_down:
+                            seen_down.add(succ)
+                            next_frontier.append(succ)
+                frontier = next_frontier[:10]
+                if not frontier:
+                    break
 
         return results
 

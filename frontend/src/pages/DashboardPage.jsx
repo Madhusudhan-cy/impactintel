@@ -94,11 +94,11 @@ export default function DashboardPage() {
             </button>
 
             <button
-              onClick={openChat}
+              onClick={() => navigate(`/repositories/${encodeURIComponent(decodedRepo)}/chat`)}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-white hover:bg-[#E2F4FC]/50 text-[#172B35] border border-[#E1ECEE] hover:border-[#55BDEB] text-xs font-semibold shadow-sm transition-all cursor-pointer"
             >
               <BotMessageSquare className="w-3.5 h-3.5 text-[#55BDEB]" />
-              <span>Ask AI Chat</span>
+              <span>Ask Prathiksha</span>
             </button>
           </div>
         </div>
@@ -175,6 +175,48 @@ export default function DashboardPage() {
             <div className="text-[10px] text-[#6B818B] font-mono mt-0.5 truncate">
               Verified AST snapshot
             </div>
+          </div>
+        </div>
+
+        {/* RAG AI Intelligence Quick Launch */}
+        <div className="p-4 sm:p-5 rounded-xl bg-gradient-to-r from-[#DDF7EF]/60 via-white to-[#E2F4FC]/60 border border-[#16B89A]/30 shadow-card flex flex-col lg:flex-row items-start lg:items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <div className="w-9 h-9 rounded-lg bg-[#16B89A] text-white flex items-center justify-center shrink-0 shadow-sm">
+              <BotMessageSquare className="w-5 h-5" />
+            </div>
+            <div>
+              <div className="flex items-center gap-2">
+                <h3 className="text-sm font-bold text-[#172B35]">Ask Prathiksha — Repository & PR Chat (RAG)</h3>
+                <Badge variant="success">LangGraph + Hybrid RAG</Badge>
+              </div>
+              <p className="text-xs text-[#6B818B] mt-0.5">
+                Ask about any file, function, dependency, or Pull Request affected files with cited source code.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {[
+              'List all PRs and affected files',
+              'Summarize codebase architecture',
+            ].map((prompt) => (
+              <button
+                key={prompt}
+                onClick={() =>
+                  navigate(`/repositories/${encodeURIComponent(decodedRepo)}/chat?q=${encodeURIComponent(prompt)}`)
+                }
+                className="px-2.5 py-1.5 rounded-lg bg-white hover:bg-[#DDF7EF]/50 border border-[#E1ECEE] hover:border-[#16B89A] text-[11px] font-medium text-[#172B35] hover:text-[#087F70] transition-colors cursor-pointer"
+              >
+                {prompt}
+              </button>
+            ))}
+            <button
+              onClick={() => navigate(`/repositories/${encodeURIComponent(decodedRepo)}/chat`)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#16B89A] hover:bg-[#087F70] text-white text-xs font-semibold shadow-sm transition-all cursor-pointer"
+            >
+              <span>Ask Prathiksha</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
           </div>
         </div>
 

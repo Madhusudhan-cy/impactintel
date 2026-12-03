@@ -15,4 +15,11 @@ export const graphApi = {
     }).toString();
     return apiClient(`/repos/${owner}/${repo}/graph/neighbors?${query}`);
   },
+  getFullGraph: (owner, repo, params = {}) => {
+    const query = new URLSearchParams({
+      max_nodes: 300,
+      ...params,
+    }).toString();
+    return apiClient(`/repos/${owner}/${repo}/graph/full?${query}`);
+  },
 };

@@ -101,9 +101,9 @@ def test_init_db_creates_vector_extension_on_postgres():
     with patch("app.db.session.Base.metadata.create_all") as mock_create_all:
         init_db(target_engine=mock_engine)
         assert mock_conn.execute.called
-        # Check text of execute call
-        call_arg = str(mock_conn.execute.call_args[0][0])
-        assert "CREATE EXTENSION IF NOT EXISTS vector" in call_arg
+        executed_sql = " ".join(str(c[0][0]) for c in mock_conn.execute.call_args_list)
+        assert "CREATE EXTENSION IF NOT EXISTS vector" in executed_sql
+        assert "CREATE INDEX IF NOT EXISTS ix_code_chunks_embedding_hnsw" in executed_sql
         assert mock_conn.commit.called
         assert mock_create_all.called
 
