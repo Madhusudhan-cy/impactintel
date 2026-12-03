@@ -64,8 +64,11 @@ class RepositoryIndexer:
 
         # 5. Extract semantic code chunks and persist them to DB for RAG Hybrid retrieval & vector search
         try:
+            from app.db.models import CodeChunkRecord
             from app.rag.chunker import CodeChunker
             from app.rag.vector_store import VectorRetriever
+            db.query(CodeChunkRecord).filter(CodeChunkRecord.repository_id == repo.id).delete(synchronize_session=False)
+            db.commit()
             chunker = CodeChunker(extractor=self.extractor)
             chunks = chunker.chunk_repository(directory_path, repository_id=repo.id, commit_sha=commit_sha)
             if chunks:

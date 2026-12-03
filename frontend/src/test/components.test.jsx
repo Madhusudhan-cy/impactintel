@@ -46,15 +46,14 @@ describe('Frontend Components & Pages', () => {
     expect(screen.getByText('PR #101')).toBeInTheDocument();
   });
 
-  it('renders Sidebar with repository navigation links and no chat in main navigation', () => {
+  it('renders Sidebar with repository navigation links including Ask Prathiksha', () => {
     renderWithProviders(<Sidebar repoInfo={{ owner: 'org', name: 'shop-repo' }} />);
     expect(screen.getByText('Overview')).toBeInTheDocument();
+    expect(screen.getByText('Ask Prathiksha')).toBeInTheDocument();
     expect(screen.getByText('Pull Requests')).toBeInTheDocument();
     expect(screen.getByText('Knowledge Graph')).toBeInTheDocument();
     expect(screen.getByText('Analysis History')).toBeInTheDocument();
     expect(screen.getByText('Settings')).toBeInTheDocument();
-    expect(screen.queryByText('Repository AI Chat')).not.toBeInTheDocument();
-    expect(screen.queryByText('Prathiksha AI')).not.toBeInTheDocument();
   });
 
   it('renders LandingPage hero section and call to actions, with preview section removed', () => {

@@ -123,6 +123,44 @@ export default function GraphExplorerPage() {
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState([]);
   const [isLoading, setIsLoading] = useState(false);
+  const [viewMode, setViewMode] = useState('full'); // 'full' | 'focus'
+  const [typeFilter, setTypeFilter] = useState('');
+  const [graphStats, setGraphStats] = useState(null);
+
+  const loadFullGraph = useCallback(
+    async (filterType = '') => {
+      setIsLoading(true);
+      try {
+        if (typeof graphApi.getFullGraph !== 'function') {
+          const fallback = await graphApi.getNeighbors(owner, repo, null, 25);
+          if (fallback && fallback.nodes) {
+            setNodes(fallback.nodes);
+            setEdges(fallback.edges || []);
+          }
+          return;
+        }
+        const params = { max_nodes: 300 };
+        if (filterType) params.node_type = filterType;
+        const data = await graphApi.getFullGraph(owner, repo, params);
+        if (data && data.nodes) {
+          setNodes(data.nodes);
+          setEdges(data.edges || []);
+          setGraphStats({
+            returnedNodes: data.returned_nodes ?? data.nodes.length,
+            totalNodes: data.total_graph_nodes ?? data.nodes.length,
+            returnedEdges: data.returned_edges ?? (data.edges || []).length,
+            totalEdges: data.total_graph_edges ?? (data.edges || []).length,
+            truncated: Boolean(data.truncated),
+          });
+        }
+      } catch (err) {
+        console.error('Failed to load full codebase graph:', err);
+      } finally {
+        setIsLoading(false);
+      }
+    },
+    [owner, repo, setNodes, setEdges]
+  );
 
   const loadSubgraph = useCallback(
     async (centerId = null) => {
@@ -137,6 +175,7 @@ export default function GraphExplorerPage() {
           }));
           setNodes(data.nodes);
           setEdges(styledEdges);
+          setGraphStats(null);
           if (data.center_node_id) {
             setSelectedNodeId(data.center_node_id);
           }
@@ -151,8 +190,13 @@ export default function GraphExplorerPage() {
   );
 
   useEffect(() => {
-    loadSubgraph();
-  }, [loadSubgraph]);
+    if (viewMode === 'full') {
+      loadFullGraph(typeFilter);
+    } else {
+      loadSubgraph(selectedNodeId);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [owner, repo, viewMode, typeFilter]);
 
   useEffect(() => {
     if (!selectedNodeId) {
@@ -189,6 +233,7 @@ export default function GraphExplorerPage() {
   };
 
   const handleExpandNode = (nodeId) => {
+    setViewMode('focus');
     loadSubgraph(nodeId);
     setSearchResults([]);
     setSearchQuery('');
@@ -205,8 +250,8 @@ export default function GraphExplorerPage() {
 
       <div className="flex-1 relative bg-[#F5FAFA] flex overflow-hidden">
         {/* Search & Controls Overlay */}
-        <div className="absolute top-3 left-3 z-20 flex items-center gap-2">
-          <div className="relative w-64 sm:w-72">
+        <div className="absolute top-3 left-3 right-3 z-20 flex flex-wrap items-center gap-2 pointer-events-none">
+          <div className="relative w-60 sm:w-64 pointer-events-auto">
             <Search className="w-4 h-4 text-[#6B818B] absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               type="text"
@@ -235,13 +280,74 @@ export default function GraphExplorerPage() {
             )}
           </div>
 
+          {/* View Mode Switcher */}
+          <div className="pointer-events-auto inline-flex rounded-lg bg-white/95 backdrop-blur-md border border-[#E1ECEE] p-0.5 shadow-sm text-xs font-semibold">
+            <button
+              onClick={() => setViewMode('full')}
+              className={`px-2.5 py-1.5 rounded-md transition-colors cursor-pointer ${
+                viewMode === 'full'
+                  ? 'bg-[#16B89A] text-white'
+                  : 'text-[#6B818B] hover:text-[#172B35]'
+              }`}
+            >
+              Full Codebase
+            </button>
+            <button
+              onClick={() => {
+                setViewMode('focus');
+                loadSubgraph(selectedNodeId);
+              }}
+              className={`px-2.5 py-1.5 rounded-md transition-colors cursor-pointer ${
+                viewMode === 'focus'
+                  ? 'bg-[#16B89A] text-white'
+                  : 'text-[#6B818B] hover:text-[#172B35]'
+              }`}
+            >
+              Focus Node
+            </button>
+          </div>
+
+          {/* Type filter in Full Codebase mode */}
+          {viewMode === 'full' && (
+            <div className="pointer-events-auto hidden md:flex items-center gap-1 bg-white/95 backdrop-blur-md border border-[#E1ECEE] rounded-lg px-2 py-1 shadow-sm text-[11px] font-mono">
+              {[
+                { label: 'All', val: '' },
+                { label: 'Files', val: 'File' },
+                { label: 'Functions', val: 'Function' },
+                { label: 'Classes', val: 'Class' },
+                { label: 'Components', val: 'Component' },
+                { label: 'Routes', val: 'ApiRoute' },
+                { label: 'Tests', val: 'Test' },
+              ].map((opt) => (
+                <button
+                  key={opt.label}
+                  onClick={() => setTypeFilter(opt.val)}
+                  className={`px-2 py-0.5 rounded transition-colors cursor-pointer ${
+                    typeFilter === opt.val
+                      ? 'bg-[#DDF7EF] text-[#087F70] font-bold'
+                      : 'text-[#6B818B] hover:text-[#172B35]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          )}
+
           <button
-            onClick={() => loadSubgraph()}
-            className="p-2 rounded-lg bg-white border border-[#E1ECEE] text-[#6B818B] hover:text-[#087F70] hover:border-[#16B89A] shadow-sm transition-colors cursor-pointer"
-            title="Reset center"
+            onClick={() => (viewMode === 'full' ? loadFullGraph(typeFilter) : loadSubgraph())}
+            className="pointer-events-auto p-2 rounded-lg bg-white border border-[#E1ECEE] text-[#6B818B] hover:text-[#087F70] hover:border-[#16B89A] shadow-sm transition-colors cursor-pointer"
+            title="Reload graph"
           >
-            <RotateCcw className="w-4 h-4" />
+            <RotateCcw className={`w-4 h-4 ${isLoading ? 'animate-spin text-[#16B89A]' : ''}`} />
           </button>
+
+          {graphStats && (
+            <div className="pointer-events-auto px-2.5 py-1.5 rounded-lg bg-white/95 border border-[#E1ECEE] text-[11px] font-mono text-[#087F70] shadow-sm">
+              {graphStats.returnedNodes}/{graphStats.totalNodes} nodes • {graphStats.returnedEdges} edges
+              {graphStats.truncated ? ' (capped)' : ''}
+            </div>
+          )}
         </div>
 
         {/* Legend Overlay */}

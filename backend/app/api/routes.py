@@ -593,8 +593,25 @@ def chat_with_repository(
     if not ckg:
         raise HTTPException(status_code=400, detail=f"Repository '{full_name}' has no indexed graph. Run indexing first.")
 
-    # Load or generate chunks
+    # Load or generate chunks (and auto-heal stale/mismatched chunks if they don't match the indexed graph)
     chunks = VectorRetriever.load_chunks_from_db(db, repository.id)
+    if chunks and ckg.graph.number_of_nodes() > 0:
+        graph_files = {
+            (d.get("path") or nid).split("::")[0]
+            for nid, d in ckg.graph.nodes(data=True)
+            if d.get("type") != "ApiRoute"
+        }
+        chunk_files = {c.file_path for c in chunks}
+        if graph_files and not graph_files.intersection(chunk_files):
+            from app.db.models import CodeChunkRecord
+            logger.warning(
+                "Detected stale/mismatched chunks for %s (no overlap with indexed graph); clearing and re-chunking.",
+                full_name,
+            )
+            db.query(CodeChunkRecord).filter(CodeChunkRecord.repository_id == repository.id).delete(synchronize_session=False)
+            db.commit()
+            chunks = []
+
     if not chunks:
         # Fallback to chunking sample-repository ONLY for explicit dev sample repos
         if ALLOW_DEV_BYPASS and repository.full_name in ("org/shop-repo", "testorg/sample-repo"):
@@ -613,11 +630,155 @@ def chat_with_repository(
             except Exception as e:
                 logger.error(f"Could not ingest remote repo {full_name} for chunking: {e}")
 
+    # Auto-sync unanalyzed GitHub PRs when chatting on a real repository so all PRs & affected files are answerable
+    is_sample_repo = ALLOW_DEV_BYPASS and repository.full_name in ("org/shop-repo", "testorg/sample-repo")
+    pr_records = (
+        db.query(PullRequestAnalysisRecord)
+        .filter(PullRequestAnalysisRecord.repository_id == repository.id)
+        .order_by(PullRequestAnalysisRecord.created_at.desc())
+        .all()
+    )
+    if not is_sample_repo:
+        q_lower = payload.query.lower()
+        wants_pr_info = (not pr_records) or any(
+            kw in q_lower for kw in ("pr", "pull", "affected", "blast", "impact", "changed", "#")
+        )
+        if wants_pr_info:
+            try:
+                gh_sync = GitHubAppService()
+                inst_id = repository.installation_id
+                if not inst_id and gh_sync.app_id and gh_sync.private_key:
+                    inst_id = gh_sync.get_repository_installation(owner, repo)
+                    if inst_id:
+                        repository.installation_id = inst_id
+                        db.commit()
+                if inst_id or (not gh_sync.app_id):
+                    remote_prs = gh_sync.list_pull_requests(owner, repo, state="all", installation_id=inst_id, per_page=30)
+                    known_pr_nums = {p.pr_number for p in pr_records}
+                    analyzer = PullRequestImpactService(github_service=gh_sync)
+                    synced_any = False
+                    for rpr in remote_prs:
+                        pnum = rpr.get("number")
+                        if not pnum or pnum in known_pr_nums:
+                            continue
+                        changed_files = gh_sync.get_pull_request_files(owner, repo, pnum, installation_id=inst_id)
+                        patch_entries = [
+                            {
+                                "filename": cf.get("filename", ""),
+                                "status": cf.get("status", "modified"),
+                                "additions": cf.get("additions", 0),
+                                "deletions": cf.get("deletions", 0),
+                                "patch": (cf.get("patch") or "")[:800],
+                            }
+                            for cf in changed_files
+                            if cf.get("patch")
+                        ]
+                        if patch_entries:
+                            patch_cid = f"__pr_patch_{repository.id}_{pnum}__"
+                            existing_patch = db.query(ConversationRecord).filter(
+                                ConversationRecord.conversation_id == patch_cid
+                            ).first()
+                            if not existing_patch:
+                                db.add(ConversationRecord(conversation_id=patch_cid, repository_id=repository.id, messages=patch_entries))
+                            else:
+                                existing_patch.messages = patch_entries
+                            db.commit()
+                        analyzer.analyze_pull_request(
+                            db=db,
+                            full_name=full_name,
+                            pr_number=pnum,
+                            pr_title=rpr.get("title", f"PR #{pnum}"),
+                            base_branch=(rpr.get("base") or {}).get("ref", repository.default_branch or "main"),
+                            base_commit_sha=(rpr.get("base") or {}).get("sha", "HEAD"),
+                            head_commit_sha=(rpr.get("head") or {}).get("sha", "HEAD"),
+                            changed_files_info=changed_files,
+                            post_github_comment=False,
+                        )
+                        synced_any = True
+                    if synced_any:
+                        pr_records = (
+                            db.query(PullRequestAnalysisRecord)
+                            .filter(PullRequestAnalysisRecord.repository_id == repository.id)
+                            .order_by(PullRequestAnalysisRecord.created_at.desc())
+                            .all()
+                        )
+            except Exception as sync_err:
+                logger.debug(f"Non-fatal PR sync skipped during chat for {full_name}: {sync_err}")
+
+    # Load stored PR patch summaries if available
+    patch_prefix = f"__pr_patch_{repository.id}_"
+    patch_records = db.query(ConversationRecord).filter(
+        ConversationRecord.repository_id == repository.id,
+        ConversationRecord.conversation_id.like(f"{patch_prefix}%")
+    ).all()
+    pr_patches_map: Dict[int, List[Dict[str, Any]]] = {}
+    for prec in patch_records:
+        try:
+            pnum_str = prec.conversation_id[len(patch_prefix):-2]
+            pr_patches_map[int(pnum_str)] = prec.messages or []
+        except Exception:
+            continue
+
+    # Enrich RAG corpus with analyzed Pull Request impact reports and repository overview
+    from app.rag.pr_context import build_pr_context_chunks, build_repo_overview_chunk
+    pr_chunks = build_pr_context_chunks(repository.id, pr_records, pr_patches=pr_patches_map)
+    overview_chunk = build_repo_overview_chunk(repository, ckg, chunks, pr_records)
+    all_rag_chunks = list(chunks) + pr_chunks + [overview_chunk]
+
     # Initialize Hybrid Retrieval stack
-    bm25 = BM25Retriever(chunks)
-    graph_rag = GraphRAGRetriever(ckg, chunks=chunks)
-    vector = VectorRetriever(chunks)
+    bm25 = BM25Retriever(all_rag_chunks)
+    graph_rag = GraphRAGRetriever(ckg, chunks=all_rag_chunks)
+    vector = VectorRetriever(all_rag_chunks)
     hybrid = HybridRetriever(bm25_retriever=bm25, graph_rag_retriever=graph_rag, vector_retriever=vector)
+
+    # Load persistent cross-session repository memory & hydrate existing conversation from DB
+    mem_key = f"__memory_repo_{repository.id}__"
+    mem_record = db.query(ConversationRecord).filter(
+        ConversationRecord.conversation_id == mem_key,
+        ConversationRecord.repository_id == repository.id,
+    ).first()
+    persistent_facts = [
+        m.get("content", "") for m in (mem_record.messages or []) if m.get("content")
+    ] if mem_record else []
+    _CONVERSATION_MANAGER.set_persistent_memories(repository.id, persistent_facts)
+
+    # Auto-save explicit "remember ..." instructions into persistent memory
+    q_stripped = payload.query.strip()
+    q_low = q_stripped.lower()
+    if q_low.startswith("remember:") or q_low.startswith("remember that "):
+        fact_text = q_stripped.split(":", 1)[1].strip() if q_low.startswith("remember:") else q_stripped[14:].strip()
+        if fact_text:
+            updated_facts = _CONVERSATION_MANAGER.add_persistent_memory(repository.id, fact_text)
+            fact_payload = [{"role": "memory", "content": f} for f in updated_facts]
+            if not mem_record:
+                mem_record = ConversationRecord(
+                    conversation_id=mem_key,
+                    repository_id=repository.id,
+                    messages=fact_payload,
+                )
+                db.add(mem_record)
+            else:
+                mem_record.messages = fact_payload
+            db.commit()
+
+    if payload.conversation_id:
+        existing_conv = db.query(ConversationRecord).filter(
+            ConversationRecord.conversation_id == payload.conversation_id,
+            ConversationRecord.repository_id == repository.id,
+        ).first()
+        if existing_conv:
+            sum_record = db.query(ConversationRecord).filter(
+                ConversationRecord.conversation_id == f"__summary_{payload.conversation_id}__",
+                ConversationRecord.repository_id == repository.id,
+            ).first()
+            sum_data = (sum_record.messages or [{}])[0] if sum_record and sum_record.messages else {}
+            _CONVERSATION_MANAGER.hydrate_conversation(
+                conversation_id=payload.conversation_id,
+                repository_id=repository.id,
+                messages=existing_conv.messages or [],
+                summary=sum_data.get("content", ""),
+                summarized_count=int(sum_data.get("summarized_count", 0) or 0),
+            )
 
     orchestrator = ConversationalRAGOrchestrator(
         hybrid_retriever=hybrid,
@@ -631,7 +792,7 @@ def chat_with_repository(
             conversation_id=payload.conversation_id
         )
 
-        # Persist conversation turn to database
+        # Persist conversation turn & rolling summary to database
         cid = response["conversation_id"]
         conv_record = db.query(ConversationRecord).filter(ConversationRecord.conversation_id == cid).first()
         messages_snapshot = _CONVERSATION_MANAGER.get_history(cid, repository.id)
@@ -644,6 +805,18 @@ def chat_with_repository(
             db.add(conv_record)
         else:
             conv_record.messages = messages_snapshot
+
+        rolling_summary = response.get("rolling_summary") or ""
+        if rolling_summary:
+            sum_cid = f"__summary_{cid}__"
+            sum_rec = db.query(ConversationRecord).filter(ConversationRecord.conversation_id == sum_cid).first()
+            sum_count = (response.get("memory_stats") or {}).get("summarized_messages", 0)
+            sum_payload = [{"role": "summary", "content": rolling_summary, "summarized_count": sum_count}]
+            if not sum_rec:
+                db.add(ConversationRecord(conversation_id=sum_cid, repository_id=repository.id, messages=sum_payload))
+            else:
+                sum_rec.messages = sum_payload
+
         db.commit()
 
         return response
@@ -654,7 +827,55 @@ def chat_with_repository(
         raise HTTPException(status_code=500, detail=str(e))
 
 
-# 9. Retrieve Conversation History
+# 9. Retrieve Conversation History & List/Delete Chats + Persistent Memory
+@api_router.get("/repos/{owner}/{repo}/chats")
+def list_repository_chats(
+    owner: str,
+    repo: str,
+    authorization: Optional[str] = Header(None),
+    db: Session = Depends(get_db)
+):
+    current_user = _get_current_user_required(authorization)
+    full_name = f"{owner}/{repo}"
+    repository = db.query(Repository).filter(Repository.full_name == full_name).first()
+    if not repository:
+        raise HTTPException(status_code=404, detail=f"Repository '{full_name}' not found")
+    _require_repo_access(repository, current_user)
+
+    records = (
+        db.query(ConversationRecord)
+        .filter(ConversationRecord.repository_id == repository.id)
+        .order_by(ConversationRecord.updated_at.desc())
+        .all()
+    )
+    summaries = {
+        r.conversation_id[len("__summary_"): -2]: (r.messages or [{}])[0].get("content", "")
+        for r in records
+        if r.conversation_id.startswith("__summary_") and r.conversation_id.endswith("__") and r.messages
+    }
+
+    chats = []
+    for r in records:
+        if (
+            r.conversation_id.startswith("__memory_repo_")
+            or r.conversation_id.startswith("__summary_")
+            or r.conversation_id.startswith("__pr_patch_")
+        ):
+            continue
+        msgs = r.messages or []
+        first_user = next((m.get("content", "") for m in msgs if m.get("role") == "user"), "")
+        title = (first_user[:48] + "...") if len(first_user) > 48 else (first_user or "New Conversation")
+        chats.append({
+            "conversation_id": r.conversation_id,
+            "title": title,
+            "message_count": len(msgs),
+            "has_summary": bool(summaries.get(r.conversation_id)),
+            "summary": summaries.get(r.conversation_id, ""),
+            "updated_at": r.updated_at.isoformat() if r.updated_at else None,
+        })
+    return {"repository": full_name, "chats": chats}
+
+
 @api_router.get("/repos/{owner}/{repo}/chat/{conversation_id}")
 def get_chat_history(
     owner: str,
@@ -671,20 +892,149 @@ def get_chat_history(
     _require_repo_access(repository, current_user)
 
     history = _CONVERSATION_MANAGER.get_history(conversation_id, repository.id)
+    sum_record = db.query(ConversationRecord).filter(
+        ConversationRecord.conversation_id == f"__summary_{conversation_id}__",
+        ConversationRecord.repository_id == repository.id,
+    ).first()
+    sum_data = (sum_record.messages or [{}])[0] if sum_record and sum_record.messages else {}
+
     if not history:
-        # Check DB persistent record
         conv_record = db.query(ConversationRecord).filter(
             ConversationRecord.conversation_id == conversation_id,
             ConversationRecord.repository_id == repository.id
         ).first()
         if conv_record:
             history = conv_record.messages or []
+            _CONVERSATION_MANAGER.hydrate_conversation(
+                conversation_id=conversation_id,
+                repository_id=repository.id,
+                messages=history,
+                summary=sum_data.get("content", ""),
+                summarized_count=int(sum_data.get("summarized_count", 0) or 0),
+            )
 
+    mem_ctx = _CONVERSATION_MANAGER.get_memory_context(conversation_id, repository.id)
     return {
         "conversation_id": conversation_id,
         "repository": full_name,
-        "messages": history
+        "messages": history,
+        "rolling_summary": mem_ctx["rolling_summary"],
+        "memory_stats": mem_ctx["stats"],
     }
+
+
+@api_router.delete("/repos/{owner}/{repo}/chat/{conversation_id}")
+def delete_chat_conversation(
+    owner: str,
+    repo: str,
+    conversation_id: str,
+    authorization: Optional[str] = Header(None),
+    db: Session = Depends(get_db)
+):
+    current_user = _get_current_user_required(authorization)
+    full_name = f"{owner}/{repo}"
+    repository = db.query(Repository).filter(Repository.full_name == full_name).first()
+    if not repository:
+        raise HTTPException(status_code=404, detail=f"Repository '{full_name}' not found")
+    _require_repo_access(repository, current_user)
+
+    db.query(ConversationRecord).filter(
+        ConversationRecord.repository_id == repository.id,
+        ConversationRecord.conversation_id.in_([conversation_id, f"__summary_{conversation_id}__"]),
+    ).delete(synchronize_session=False)
+    db.commit()
+    _CONVERSATION_MANAGER._conversations.pop(conversation_id, None)
+    return {"status": "deleted", "conversation_id": conversation_id}
+
+
+class PersistentMemoryRequest(BaseModel):
+    fact: str
+
+
+@api_router.get("/repos/{owner}/{repo}/memory")
+def get_repository_persistent_memory(
+    owner: str,
+    repo: str,
+    authorization: Optional[str] = Header(None),
+    db: Session = Depends(get_db)
+):
+    current_user = _get_current_user_required(authorization)
+    full_name = f"{owner}/{repo}"
+    repository = db.query(Repository).filter(Repository.full_name == full_name).first()
+    if not repository:
+        raise HTTPException(status_code=404, detail=f"Repository '{full_name}' not found")
+    _require_repo_access(repository, current_user)
+
+    mem_key = f"__memory_repo_{repository.id}__"
+    mem_record = db.query(ConversationRecord).filter(
+        ConversationRecord.conversation_id == mem_key,
+        ConversationRecord.repository_id == repository.id,
+    ).first()
+    facts = [m.get("content", "") for m in (mem_record.messages or []) if m.get("content")] if mem_record else []
+    _CONVERSATION_MANAGER.set_persistent_memories(repository.id, facts)
+    return {"repository": full_name, "memories": facts}
+
+
+@api_router.post("/repos/{owner}/{repo}/memory")
+def add_repository_persistent_memory(
+    owner: str,
+    repo: str,
+    payload: PersistentMemoryRequest,
+    authorization: Optional[str] = Header(None),
+    db: Session = Depends(get_db)
+):
+    current_user = _get_current_user_required(authorization)
+    full_name = f"{owner}/{repo}"
+    repository = db.query(Repository).filter(Repository.full_name == full_name).first()
+    if not repository:
+        raise HTTPException(status_code=404, detail=f"Repository '{full_name}' not found")
+    _require_repo_access(repository, current_user)
+
+    mem_key = f"__memory_repo_{repository.id}__"
+    mem_record = db.query(ConversationRecord).filter(
+        ConversationRecord.conversation_id == mem_key,
+        ConversationRecord.repository_id == repository.id,
+    ).first()
+    existing = [m.get("content", "") for m in (mem_record.messages or []) if m.get("content")] if mem_record else []
+    _CONVERSATION_MANAGER.set_persistent_memories(repository.id, existing)
+    updated = _CONVERSATION_MANAGER.add_persistent_memory(repository.id, payload.fact)
+    fact_payload = [{"role": "memory", "content": f} for f in updated]
+    if not mem_record:
+        db.add(ConversationRecord(conversation_id=mem_key, repository_id=repository.id, messages=fact_payload))
+    else:
+        mem_record.messages = fact_payload
+    db.commit()
+    return {"repository": full_name, "memories": updated}
+
+
+@api_router.delete("/repos/{owner}/{repo}/memory/{item_index}")
+def delete_repository_persistent_memory(
+    owner: str,
+    repo: str,
+    item_index: int,
+    authorization: Optional[str] = Header(None),
+    db: Session = Depends(get_db)
+):
+    current_user = _get_current_user_required(authorization)
+    full_name = f"{owner}/{repo}"
+    repository = db.query(Repository).filter(Repository.full_name == full_name).first()
+    if not repository:
+        raise HTTPException(status_code=404, detail=f"Repository '{full_name}' not found")
+    _require_repo_access(repository, current_user)
+
+    mem_key = f"__memory_repo_{repository.id}__"
+    mem_record = db.query(ConversationRecord).filter(
+        ConversationRecord.conversation_id == mem_key,
+        ConversationRecord.repository_id == repository.id,
+    ).first()
+    facts = [m.get("content", "") for m in (mem_record.messages or []) if m.get("content")] if mem_record else []
+    if 0 <= item_index < len(facts):
+        facts.pop(item_index)
+    _CONVERSATION_MANAGER.set_persistent_memories(repository.id, facts)
+    if mem_record:
+        mem_record.messages = [{"role": "memory", "content": f} for f in facts]
+        db.commit()
+    return {"repository": full_name, "memories": facts}
 
 
 # ============================================================================
@@ -1283,4 +1633,149 @@ def get_graph_neighbors_for_react_flow(
         "center_node_id": target_id,
         "nodes": flow_nodes,
         "edges": flow_edges
+    }
+
+
+@api_router.get("/repos/{owner}/{repo}/graph/full")
+def get_full_codebase_graph(
+    owner: str,
+    repo: str,
+    max_nodes: int = Query(300, ge=10, le=1000),
+    node_type: Optional[str] = Query(None, description="Optional node type filter (File, Function, Class, Component, ApiRoute, Test)"),
+    authorization: Optional[str] = Header(None),
+    db: Session = Depends(get_db)
+):
+    """
+    Return the full Code Knowledge Graph of the repository formatted for React Flow,
+    grouping symbols by their source file in a clean non-overlapping grid layout.
+    """
+    current_user = _get_current_user_required(authorization)
+    full_name = f"{owner}/{repo}"
+    repository = db.query(Repository).filter(Repository.full_name == full_name).first()
+    if not repository:
+        raise HTTPException(status_code=404, detail=f"Repository '{full_name}' not registered")
+    _require_repo_access(repository, current_user)
+
+    ckg, _ = RepositoryStore.load_graph(db, repository.id)
+    if not ckg:
+        raise HTTPException(status_code=400, detail="Repository graph not indexed")
+
+    total_graph_nodes = ckg.graph.number_of_nodes()
+    total_graph_edges = ckg.graph.number_of_edges()
+
+    # Map ApiRoute nodes to the file of their handler so routes group with their file
+    route_file_map: Dict[str, str] = {}
+    for src, tgt, edata in ckg.graph.edges(data=True):
+        if edata.get("type") == "handled_by" and "::" in tgt:
+            route_file_map[src] = tgt.split("::")[0]
+
+    # Collect and optionally filter nodes
+    all_nodes = []
+    for nid, data in ckg.graph.nodes(data=True):
+        ntype = data.get("type", "Symbol")
+        if node_type:
+            if node_type == "File":
+                if not (ntype == "File" or (ntype == "Test" and "::" not in nid)):
+                    continue
+            elif node_type == "Function":
+                if not (ntype == "Function" or (ntype == "Test" and "::" in nid)):
+                    continue
+            elif ntype != node_type:
+                continue
+        all_nodes.append((nid, data))
+
+    # Group nodes by file path so every file and its symbols sit together cleanly
+    files_map: Dict[str, List[tuple]] = {}
+    for nid, data in all_nodes:
+        raw_path = data.get("path") or nid
+        if "::" in raw_path:
+            fpath = raw_path.split("::")[0]
+        elif data.get("type") == "ApiRoute" and nid in route_file_map:
+            fpath = route_file_map[nid]
+        else:
+            fpath = raw_path
+        files_map.setdefault(fpath, []).append((nid, data))
+
+    # Sort files deterministically; put File/Test nodes first inside each file cluster
+    def _sort_in_file(item):
+        nid, d = item
+        t = d.get("type", "Symbol")
+        rank = 0 if t in ("File", "Test") and "::" not in nid else 1
+        return (rank, d.get("name") or nid)
+
+    flow_nodes = []
+    selected_ids = set()
+
+    # Grid of file clusters: 4 columns wide
+    col_count = 4
+    col_width = 340
+    row_y_offsets = [0] * col_count
+    sorted_files = sorted(files_map.keys())
+
+    for file_idx, fpath in enumerate(sorted_files):
+        if len(flow_nodes) >= max_nodes:
+            break
+        col = file_idx % col_count
+        base_x = col * col_width
+        base_y = row_y_offsets[col]
+
+        members = sorted(files_map[fpath], key=_sort_in_file)
+        y_cursor = base_y
+        for nid, data in members:
+            if len(flow_nodes) >= max_nodes:
+                break
+            is_file_root = "::" not in nid
+            x_pos = base_x if is_file_root else base_x + 36
+            selected_ids.add(nid)
+            flow_nodes.append({
+                "id": nid,
+                "type": "custom",
+                "data": {
+                    "label": data.get("name") or nid.split("::")[-1],
+                    "nodeType": data.get("type", "Symbol"),
+                    "path": fpath,
+                    "language": data.get("language", "unknown"),
+                },
+                "position": {"x": x_pos, "y": y_cursor}
+            })
+            y_cursor += 96
+
+        row_y_offsets[col] = y_cursor + 48
+
+    edge_colors = {
+        "imports": "#55BDEB",
+        "defines": "#CBD5E1",
+        "calls": "#16B89A",
+        "renders": "#258FC7",
+        "handled_by": "#087F70",
+        "fetches": "#0EA5E9",
+        "tests": "#F43F5E",
+    }
+
+    flow_edges = []
+    for src, tgt, edata in ckg.graph.edges(data=True):
+        if src in selected_ids and tgt in selected_ids:
+            rel_type = edata.get("type", "calls")
+            flow_edges.append({
+                "id": f"edge_{src}_{tgt}_{rel_type}",
+                "source": src,
+                "target": tgt,
+                "label": rel_type,
+                "animated": rel_type in ("calls", "imports", "fetches"),
+                "style": {
+                    "stroke": edge_colors.get(rel_type, "#94A3B8"),
+                    "strokeWidth": 1.4 if rel_type != "defines" else 1.0,
+                },
+                "labelStyle": {"fill": "#475569", "fontSize": 9, "fontFamily": "monospace"},
+            })
+
+    return {
+        "repository": full_name,
+        "total_graph_nodes": total_graph_nodes,
+        "total_graph_edges": total_graph_edges,
+        "returned_nodes": len(flow_nodes),
+        "returned_edges": len(flow_edges),
+        "truncated": len(flow_nodes) < len(all_nodes),
+        "nodes": flow_nodes,
+        "edges": flow_edges,
     }

@@ -2,7 +2,7 @@ import re
 from typing import List, Tuple, Optional, Dict
 from rank_bm25 import BM25Okapi
 
-from app.rag.chunker import CodeChunk
+from app.rag.chunker import CodeChunk, format_contextual_chunk_text
 
 
 def tokenize_code(text: str) -> List[str]:
@@ -49,8 +49,8 @@ class BM25Retriever:
         self.chunks = list(chunks)
         self._corpus_tokens = []
         for chunk in self.chunks:
-            # Combine content, file_path, and symbol_name for rich keyword indexing
-            full_text = f"{chunk.file_path} {chunk.symbol_name or ''} {chunk.content}"
+            # Combine contextual header (file, symbol, language, imports) + content
+            full_text = format_contextual_chunk_text(chunk)
             tokens = tokenize_code(full_text)
             self._corpus_tokens.append(tokens)
 

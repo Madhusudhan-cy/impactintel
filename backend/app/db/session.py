@@ -88,6 +88,21 @@ def init_db(target_engine: Optional[Engine] = None) -> None:
 
     try:
         Base.metadata.create_all(bind=eng)
+        if dialect_name == "postgresql":
+            try:
+                from app.db.models import HAS_PGVECTOR as _HAS_PGV
+            except ImportError:
+                _HAS_PGV = False
+            if _HAS_PGV:
+                try:
+                    with eng.connect() as conn:
+                        conn.execute(text(
+                            "CREATE INDEX IF NOT EXISTS ix_code_chunks_embedding_hnsw "
+                            "ON code_chunks USING hnsw (embedding vector_cosine_ops);"
+                        ))
+                        conn.commit()
+                except Exception as idx_err:
+                    logger.warning("Could not create HNSW index on code_chunks.embedding (%s).", idx_err)
         logger.info("Database schema initialized successfully.")
     except Exception as db_err:
         logger.error("Failed to initialize database tables: %s", db_err, exc_info=True)

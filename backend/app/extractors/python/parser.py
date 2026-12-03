@@ -125,7 +125,11 @@ class PythonExtractor:
                     type=sym_type,
                     path=rel_path,
                     name=func_name,
-                    language="python"
+                    language="python",
+                    metadata={
+                        "start_line": stmt.lineno,
+                        "end_line": getattr(stmt, "end_lineno", stmt.lineno),
+                    },
                 )
                 nodes.append(func_node)
                 local_symbols[func_name] = ExtractedSymbol(
@@ -161,6 +165,10 @@ class PythonExtractor:
             elif isinstance(stmt, ast.ClassDef):
                 cls_name = stmt.name
                 cls_node = Node.create_class(rel_path, cls_name, language="python")
+                cls_node.metadata.update({
+                    "start_line": stmt.lineno,
+                    "end_line": getattr(stmt, "end_lineno", stmt.lineno),
+                })
                 nodes.append(cls_node)
                 local_symbols[cls_name] = ExtractedSymbol(
                     name=cls_name,
@@ -191,7 +199,11 @@ class PythonExtractor:
                             type=NodeType.FUNCTION,
                             path=rel_path,
                             name=f"{cls_name}.{method_name}",
-                            language="python"
+                            language="python",
+                            metadata={
+                                "start_line": item.lineno,
+                                "end_line": getattr(item, "end_lineno", item.lineno),
+                            },
                         )
                         nodes.append(method_node)
                         local_symbols[f"{cls_name}.{method_name}"] = ExtractedSymbol(

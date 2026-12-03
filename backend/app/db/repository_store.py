@@ -162,7 +162,8 @@ class RepositoryStore:
             Node(
                 id=nr.node_id,
                 type=NodeType(nr.node_type) if nr.node_type in [e.value for e in NodeType] else NodeType.FILE,
-                path=nr.node_id,
+                path=nr.node_id.split("::")[0] if "::" in nr.node_id else nr.node_id,
+                name=(nr.meta_data or {}).get("name") or (nr.node_id.split("::", 1)[1] if "::" in nr.node_id else nr.node_id),
                 language=nr.language,
                 metadata=nr.meta_data or {}
             )

@@ -2,6 +2,7 @@ import React from 'react';
 import { NavLink, useParams, useNavigate } from 'react-router-dom';
 import {
   LayoutDashboard,
+  BotMessageSquare,
   GitPullRequest,
   Network,
   History,
@@ -25,6 +26,12 @@ export default function Sidebar({ repoInfo, mobileOpen = false, onCloseMobile })
       to: `/repositories/${encodeURIComponent(currentRepo)}/overview`,
       label: 'Overview',
       icon: LayoutDashboard,
+    },
+    {
+      to: `/repositories/${encodeURIComponent(currentRepo)}/chat`,
+      label: 'Ask Prathiksha',
+      badge: 'RAG',
+      icon: BotMessageSquare,
     },
     {
       to: `/repositories/${encodeURIComponent(currentRepo)}/pull-requests`,
@@ -140,7 +147,12 @@ export default function Sidebar({ repoInfo, mobileOpen = false, onCloseMobile })
                   }
                 >
                   <Icon className="w-4 h-4 shrink-0" />
-                  <span>{item.label}</span>
+                  <span className="flex-1">{item.label}</span>
+                  {item.badge && (
+                    <span className="px-1.5 py-0.5 rounded bg-[#16B89A]/15 text-[#087F70] font-mono text-[9px] font-bold">
+                      {item.badge}
+                    </span>
+                  )}
                 </NavLink>
               );
             })}

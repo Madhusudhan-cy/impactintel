@@ -1,12 +1,13 @@
 import math
 import hashlib
+import os
 from abc import ABC, abstractmethod
 from typing import List, Tuple, Optional, Dict, Any
 import numpy as np
 from sqlalchemy.orm import Session
 
 from app.db.models import CodeChunkRecord, HAS_PGVECTOR
-from app.rag.chunker import CodeChunk
+from app.rag.chunker import CodeChunk, format_contextual_chunk_text
 
 
 class BaseEmbedder(ABC):
@@ -45,7 +46,10 @@ class DeterministicHashEmbedder(BaseEmbedder):
         return self._dim
 
     def embed_text(self, text: str) -> List[float]:
-        tokens = text.lower().split()
+        from app.rag.bm25 import tokenize_code
+        tokens = tokenize_code(text)
+        if not tokens:
+            tokens = text.lower().split()
         if not tokens:
             return [0.0] * self._dim
 
@@ -101,11 +105,81 @@ class SentenceTransformerEmbedder(BaseEmbedder):
         return DeterministicHashEmbedder(dim=self._dim).embed_text(text)
 
 
+_FASTEMBED_CACHE: Dict[str, Any] = {}
+
+
+class FastEmbedEmbedder(BaseEmbedder):
+    """
+    Local neural embedding engine using fastembed (ONNX Runtime, 384-d).
+    Defaults to BAAI/bge-small-en-v1.5 for fast, zero-API-key semantic code & text retrieval.
+    """
+    def __init__(self, model_name_or_path: str = "BAAI/bge-small-en-v1.5", dim: int = 384):
+        self._name = model_name_or_path
+        self._dim = dim
+
+    def _get_model(self):
+        if self._name not in _FASTEMBED_CACHE:
+            try:
+                from fastembed import TextEmbedding
+                import onnxruntime as ort
+                avail = ort.get_available_providers()
+                providers = [p for p in ("CUDAExecutionProvider", "DmlExecutionProvider") if p in avail]
+                if providers:
+                    providers.append("CPUExecutionProvider")
+                else:
+                    providers = None
+                try:
+                    _FASTEMBED_CACHE[self._name] = TextEmbedding(
+                        model_name=self._name, providers=providers, local_files_only=True
+                    )
+                except Exception:
+                    try:
+                        _FASTEMBED_CACHE[self._name] = TextEmbedding(
+                            model_name=self._name, providers=providers
+                        )
+                    except Exception:
+                        _FASTEMBED_CACHE[self._name] = TextEmbedding(
+                            model_name=self._name, local_files_only=True
+                        )
+            except Exception:
+                _FASTEMBED_CACHE[self._name] = None
+        return _FASTEMBED_CACHE[self._name]
+
+    @property
+    def model_name(self) -> str:
+        return self._name
+
+    @property
+    def dimension(self) -> int:
+        return self._dim
+
+    def embed_texts(self, texts: List[str]) -> List[List[float]]:
+        if not texts:
+            return []
+        model = self._get_model()
+        if model is not None:
+            return [vec.tolist() for vec in model.embed(texts)]
+        fallback = DeterministicHashEmbedder(dim=self._dim)
+        return [fallback.embed_text(t) for t in texts]
+
+    def embed_text(self, text: str) -> List[float]:
+        return self.embed_texts([text])[0]
+
+
 def get_default_embedder() -> BaseEmbedder:
     """
     Pluggable local embedding resolver:
-    Uses SentenceTransformerEmbedder if available, otherwise DeterministicHashEmbedder.
+    Uses FastEmbedEmbedder (BAAI/bge-small-en-v1.5) by default when fastembed is installed,
+    falling back to SentenceTransformerEmbedder or DeterministicHashEmbedder.
+    Set USE_HASH_EMBEDDER=1 for offline/hash-only mode.
     """
+    if os.environ.get("USE_HASH_EMBEDDER", "").lower() in ("1", "true", "yes"):
+        return DeterministicHashEmbedder()
+    try:
+        import fastembed  # noqa: F401
+        return FastEmbedEmbedder()
+    except ImportError:
+        pass
     try:
         import sentence_transformers  # noqa: F401
         return SentenceTransformerEmbedder()
@@ -146,15 +220,43 @@ class VectorRetriever:
         self.model_name = self.embedder.model_name
         self.chunks: List[CodeChunk] = []
         self.embeddings: Dict[str, List[float]] = {}
+        self._matrix: Optional[np.ndarray] = None
         if chunks:
             self.index_chunks(chunks)
 
     def index_chunks(self, chunks: List[CodeChunk]) -> None:
-        """Compute and cache embeddings for a collection of CodeChunk instances."""
+        """Store or compute embeddings for CodeChunk instances, reusing cached vectors when model & dim match."""
         self.chunks = list(chunks)
+        missing_chunks: List[CodeChunk] = []
         for chunk in self.chunks:
-            repr_text = f"{chunk.symbol_name or ''} {chunk.file_path} {chunk.content}"
-            self.embeddings[chunk.chunk_id] = self.embedder.embed_text(repr_text)
+            model_ok = (chunk.embedding_model is None) or (chunk.embedding_model == self.model_name)
+            if model_ok and chunk.embedding is not None and len(chunk.embedding) == self.dim:
+                self.embeddings[chunk.chunk_id] = [float(x) for x in chunk.embedding]
+            else:
+                missing_chunks.append(chunk)
+
+        if missing_chunks:
+            texts = [format_contextual_chunk_text(c) for c in missing_chunks]
+            if hasattr(self.embedder, "embed_texts"):
+                vectors = self.embedder.embed_texts(texts)
+            else:
+                vectors = [self.embedder.embed_text(t) for t in texts]
+            for chunk, vec in zip(missing_chunks, vectors):
+                self.embeddings[chunk.chunk_id] = vec
+                chunk.embedding = vec
+                chunk.embedding_model = self.model_name
+
+        # Precompute L2-normalized numpy matrix for fast vectorized cosine similarity
+        if self.chunks:
+            mat = np.array(
+                [self.embeddings.get(c.chunk_id, [0.0] * self.dim) for c in self.chunks],
+                dtype=np.float32,
+            )
+            norms = np.linalg.norm(mat, axis=1, keepdims=True)
+            norms[norms == 0] = 1.0
+            self._matrix = mat / norms
+        else:
+            self._matrix = None
 
     def retrieve(
         self,
@@ -169,21 +271,89 @@ class VectorRetriever:
         if not self.chunks or not self.embeddings:
             return []
 
-        query_vec = self.embedder.embed_text(query)
-        scored: List[Tuple[CodeChunk, float]] = []
+        query_vec = np.array(self.embedder.embed_text(query), dtype=np.float32)
+        q_norm = np.linalg.norm(query_vec)
+        if q_norm == 0:
+            return []
+        query_vec = query_vec / q_norm
 
+        if self._matrix is not None and len(self._matrix) == len(self.chunks):
+            sims = self._matrix @ query_vec
+            scored: List[Tuple[CodeChunk, float]] = []
+            for idx, sim in enumerate(sims.tolist()):
+                if sim <= 0.0:
+                    continue
+                chunk = self.chunks[idx]
+                if repository_id is not None and chunk.repository_id != repository_id:
+                    continue
+                scored.append((chunk, float(sim)))
+            scored.sort(key=lambda x: x[1], reverse=True)
+            return scored[:top_k]
+
+        scored_fallback: List[Tuple[CodeChunk, float]] = []
+        q_list = query_vec.tolist()
         for chunk in self.chunks:
             if repository_id is not None and chunk.repository_id != repository_id:
                 continue
             chunk_vec = self.embeddings.get(chunk.chunk_id)
             if not chunk_vec:
                 continue
-            sim = cosine_similarity(query_vec, chunk_vec)
+            sim = cosine_similarity(q_list, chunk_vec)
             if sim > 0.0:
-                scored.append((chunk, sim))
+                scored_fallback.append((chunk, sim))
 
-        scored.sort(key=lambda x: x[1], reverse=True)
-        return scored[:top_k]
+        scored_fallback.sort(key=lambda x: x[1], reverse=True)
+        return scored_fallback[:top_k]
+
+    def retrieve_from_db(
+        self,
+        db: Session,
+        query: str,
+        top_k: int = 5,
+        repository_id: Optional[int] = None,
+    ) -> List[Tuple[CodeChunk, float]]:
+        """
+        Execute vector similarity search directly in PostgreSQL via pgvector (<=> cosine distance)
+        when connected to PostgreSQL+pgvector, falling back to in-memory cosine similarity on SQLite.
+        """
+        dialect_name = getattr(getattr(db, "bind", None), "dialect", None)
+        is_pg = getattr(dialect_name, "name", "") == "postgresql"
+        if is_pg and HAS_PGVECTOR:
+            from sqlalchemy import text
+            query_vec = self.embedder.embed_text(query)
+            vec_literal = "[" + ",".join(f"{float(x):.8f}" for x in query_vec) + "]"
+            dist_expr = text("embedding <=> CAST(:qvec AS vector)")
+            sim_expr = text("(1.0 - (embedding <=> CAST(:qvec AS vector))) AS sim")
+            q = db.query(CodeChunkRecord, sim_expr)
+            if repository_id is not None:
+                q = q.filter(CodeChunkRecord.repository_id == repository_id)
+            q = q.filter(CodeChunkRecord.embedding.isnot(None)).order_by(dist_expr).params(qvec=vec_literal).limit(top_k)
+            results: List[Tuple[CodeChunk, float]] = []
+            for r, sim in q.all():
+                sim_f = float(sim or 0.0)
+                if sim_f <= 0.0:
+                    continue
+                results.append((
+                    CodeChunk(
+                        chunk_id=r.chunk_id,
+                        repository_id=r.repository_id,
+                        file_path=r.file_path,
+                        language=r.language,
+                        symbol_name=r.symbol_name,
+                        symbol_type=r.symbol_type,
+                        start_line=r.start_line,
+                        end_line=r.end_line,
+                        content=r.content,
+                        commit_sha=r.commit_sha,
+                        associated_node_id=r.associated_node_id,
+                        parent_file=r.parent_file,
+                        imports=r.imports or [],
+                        embedding_model=r.embedding_model,
+                    ),
+                    sim_f,
+                ))
+            return results
+        return self.retrieve(query=query, top_k=top_k, repository_id=repository_id)
 
     @staticmethod
     def save_chunks_to_db(
@@ -200,11 +370,19 @@ class VectorRetriever:
         immediately in the chatbot's retrieval results.
         """
         emb_engine = embedder or get_default_embedder()
-        for c in chunks:
-            repr_text = f"{c.symbol_name or ''} {c.file_path} {c.content}"
-            emb = emb_engine.embed_text(repr_text)
+        existing_records = {
+            r.chunk_id: r
+            for r in db.query(CodeChunkRecord).filter(CodeChunkRecord.repository_id == repository_id).all()
+        }
+        texts = [format_contextual_chunk_text(c) for c in chunks]
+        if hasattr(emb_engine, "embed_texts"):
+            embeddings = emb_engine.embed_texts(texts)
+        else:
+            embeddings = [emb_engine.embed_text(t) for t in texts]
 
-            rec = db.query(CodeChunkRecord).filter(CodeChunkRecord.chunk_id == c.chunk_id).first()
+        for c, emb in zip(chunks, embeddings):
+
+            rec = existing_records.get(c.chunk_id)
             if not rec:
                 rec = CodeChunkRecord(
                     chunk_id=c.chunk_id,
@@ -268,6 +446,12 @@ class VectorRetriever:
         records = db.query(CodeChunkRecord).filter(CodeChunkRecord.repository_id == repository_id).all()
         chunks = []
         for r in records:
+            stored_emb = None
+            if r.embedding is not None:
+                try:
+                    stored_emb = [float(x) for x in r.embedding]
+                except Exception:
+                    stored_emb = None
             chunks.append(
                 CodeChunk(
                     chunk_id=r.chunk_id,
@@ -282,7 +466,9 @@ class VectorRetriever:
                     commit_sha=r.commit_sha,
                     associated_node_id=r.associated_node_id,
                     parent_file=r.parent_file,
-                    imports=r.imports or []
+                    imports=r.imports or [],
+                    embedding=stored_emb,
+                    embedding_model=r.embedding_model,
                 )
             )
         return chunks

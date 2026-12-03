@@ -27,6 +27,60 @@ SUPPORTED_JS_TS_EXTENSIONS = {
     ".cjs"
 }
 
+# Supported file extensions for Python extraction
+SUPPORTED_PYTHON_EXTENSIONS = {".py"}
+
+# Supported file extensions for generic tree-sitter extraction (all other languages)
+SUPPORTED_GENERIC_EXTENSIONS = {
+    # Java
+    ".java",
+    # C / C++
+    ".c", ".h", ".cpp", ".cxx", ".cc", ".hpp", ".hxx", ".hh",
+    # C#
+    ".cs",
+    # Go
+    ".go",
+    # Rust
+    ".rs",
+    # Ruby
+    ".rb",
+    # PHP
+    ".php",
+    # Swift
+    ".swift",
+    # Kotlin
+    ".kt", ".kts",
+    # Scala
+    ".scala",
+    # R
+    ".r", ".R",
+    # Lua
+    ".lua",
+    # Dart
+    ".dart",
+    # Shell / Bash
+    ".sh", ".bash",
+    # Web (HTML, CSS, SCSS)
+    ".html", ".htm", ".css", ".scss",
+    # Data / Config
+    ".sql", ".yml", ".yaml", ".toml",
+    # Markdown
+    ".md",
+    # Haskell
+    ".hs",
+    # Elixir
+    ".ex", ".exs",
+    # Perl
+    ".pl", ".pm",
+    # Objective-C
+    ".m", ".mm",
+    # Zig
+    ".zig",
+}
+
+# All supported source file extensions (union of all extractors)
+ALL_SUPPORTED_EXTENSIONS = SUPPORTED_JS_TS_EXTENSIONS | SUPPORTED_PYTHON_EXTENSIONS | SUPPORTED_GENERIC_EXTENSIONS
+
 # Directories to ignore during repository scanning
 IGNORED_DIRECTORIES = {
     "node_modules",
@@ -35,7 +89,15 @@ IGNORED_DIRECTORIES = {
     "build",
     "coverage",
     ".venv",
-    "__pycache__"
+    "__pycache__",
+    ".idea",
+    ".vscode",
+    "vendor",
+    "target",
+    "bin",
+    "obj",
+    ".gradle",
+    ".mvn",
 }
 
 # Database Configuration
